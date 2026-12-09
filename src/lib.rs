@@ -1,4 +1,4 @@
-//! hoi4-rust-accel v1.4: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.0.0)
+//! hoi4-rust-accel v1.5.0: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.x)
 //!
 //! Features (non-destructive LD_PRELOAD, configurable via `hoi4_accel.ini` or `HOI4_ACCEL_*` env vars):
 //!   1. fast_sched / HOI4_ACCEL_FAST_SCHED=1       : Lock-free zero-bounce Rust worker scheduler (PopTaskOrWait @ 0x3666d70).
@@ -14,16 +14,19 @@
 //!  11. fast_alloc / HOI4_ACCEL_FAST_ALLOC=1       : 128 MB lock-free ABA-safe slab + TLS magazine on CPdxNewDeleteAllocator (0x4349510).
 //!  12. civil_war_fix / HOI4_ACCEL_CIVIL_WAR_FIX=1 : Coalesces 100+ per-state map/supply overlay rebuilds in CCivilWarSetup::Execute (0x1bdfa80).
 //!  13. ai_smart_supply / HOI4_ACCEL_AI_SMART_SUPPLY=1 : Proactive AI railway, motorization & native wartime land `supply_node` auto-builder v3 (FixSupplyBottlenecks @ 0x742d40, 2-hop BFS, >=12 fac).
-//!  14. ai_capture_empty / HOI4_ACCEL_AI_CAPTURE_EMPTY=1 : Native MP-safe `CMoveCommand` empty enemy tile capture for idle divisions with pocket-safety filter (0x253e000 + CSession::Post).
+//!  14. ai_capture_empty / HOI4_ACCEL_AI_CAPTURE_EMPTY=1 : Native MP-safe `CMoveCommand` empty-tile capture v2 with Hub/Port/VP targeting & dynamic cap (0x253e000 + CSession::Post).
 //!  15. ai_smart_airbase / HOI4_ACCEL_AI_SMART_AIRBASE=1 : Boosts needed frontline air_base queue prio (0x74f4d0) + coverage rebasing.
 //!  16. ai_tactical_prudence / HOI4_ACCEL_AI_TACTICAL_PRUDENCE=1 : Non-cheating Sheep-AI tactical prudence, anti-frontline-shuffling, equipment conservation, AIFC spearheads & empty-tile patch.
 //!  17. ai_smart_naval / HOI4_ACCEL_AI_SMART_NAVAL=1 : Stops 1-div portless suicide naval invasions & concentrates Strike Force battle fleets (15 NDefines::NAI).
 //!  18. ai_smart_armor / HOI4_ACCEL_AI_SMART_ARMOR=1 : Dynamic industrial-scaled armor/mechanized strategy & tank template/upgrade AI (CAIStrategyStore::GetStrategyValue @ 0x434ea90+0x28).
 //!  19. ai_smart_peace / HOI4_ACCEL_AI_SMART_PEACE=1 : Anti-bordergore peace conference scoring (CPeaceWinnerAi::CalcStateActionScore @ 0xeafef0).
-//!  20. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
-//!  21. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
-//!  22. fast_save / HOI4_ACCEL_FAST_SAVE=1         : Removes blocking synchronous fsync() stalls during saves (0x3672b60).
-//!  23. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
+//!  20. ai_smart_air / HOI4_ACCEL_AI_SMART_AIR=1   : Fighter/CAS concentration on active ground combats, faster air realloc & BBA air designer XP discipline (12 NDefines::NAI).
+//!  21. ai_smart_economy / HOI4_ACCEL_AI_SMART_ECONOMY=1 : Train/truck buffers, faster repairs, fuel discipline, best-MIO pick & anti-ally-flooding (10 NDefines::NAI).
+//!  22. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
+//!  23. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
+//!  24. fast_save / HOI4_ACCEL_FAST_SAVE=1         : Removes blocking synchronous fsync() stalls during saves (0x3672b60).
+//!  25. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
+//!  + Patch-resilient runtime NDefines::NAI .text auto-resolver (all 104 defines) & automatic `hoi4_accel.log` live telemetry.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -148,7 +151,8 @@ const OFF_NDEF_XP_UPG_LAND_EQ: usize = 0x4592f58;     // fp64 (100_000 -> 200_00
 const OFF_NDEF_XP_UPD_LAND_TMPL: usize = 0x4592f48;   // fp64 (200_000 -> 250_000)
 const OFF_NDEF_ASSIGN_TANKS_WAR: usize = 0x4594788;   // fp64 (600_000 -> 1_000_000)
 
-// v1.4: Native Empty-Tile Capture (CMoveCommand @ 0x253e000 + CSession::Post)
+// v1.4 -> v1.5: Native Empty-Tile Capture v2 (CMoveCommand @ 0x253e000 + CSession::Post + VP/Hub/Port targeting)
+const OFF_PROV_VP: usize = 0x38;                          // i32 CProvince::m_VictoryPoints (verified @ 0x8617eb)
 const OFF_PROV_UNITS_DATA: usize = 0x190;
 const OFF_PROV_UNITS_LEN: usize = 0x19c;
 const OFF_PROV_CTRL_TAG: usize = 0x1a8;
@@ -179,6 +183,32 @@ const OFF_NDEF_CAP_TF_MAX_CAP: usize = 0x4594b08;         // i32  (12 -> 16)
 const OFF_NDEF_SCR_TF_MAX_SHIP: usize = 0x4594b18;        // i32  (12 -> 24)
 const OFF_NDEF_STRIKE_RECALC_DAYS: usize = 0x45962d8;     // i32  (5 -> 3)
 const OFF_NDEF_MAX_PATROL_STRIKE_R: usize = 0x4594cd8;    // f32  (4.0 -> 2.0)
+
+// v1.5: Smart Air Concentration & Modern Air Upgrades (12 NDefines::NAI, auto-resolved by name with v1.20.x fallbacks)
+const OFF_NDEF_AIR_PRIO_UPD_DAYS: usize = 0x4594118;      // i32  (4 -> 2)
+const OFF_NDEF_AIR_SUP_FACTOR: usize = 0x45929f8;         // fp64 (250_000 -> 400_000)
+const OFF_NDEF_AIR_SUP_CAS_RATIO: usize = 0x4593898;      // fp64 (75_000 -> 115_000)
+const OFF_NDEF_AIR_INTERCEPT_FRAC: usize = 0x4593888;     // fp64 (25_000 -> 15_000)
+const OFF_NDEF_LAND_AIR_SUP_IMP: usize = 0x45943e8;       // fp64 (40_000 -> 120_000)
+const OFF_NDEF_LAND_CAS_PER_CMB: usize = 0x45944b8;       // fp64 (6_000_000 -> 10_000_000)
+const OFF_NDEF_LAND_CAS_PER_ARMY: usize = 0x4594498;      // fp64 (3_000_000 -> 4_500_000)
+const OFF_NDEF_LAND_CAS_ARMY_LIM: usize = 0x4594488;      // i32  (200 -> 400)
+const OFF_NDEF_XP_UPG_AIR_EQ: usize = 0x4592f78;          // fp64 (100_000 -> 200_000)
+const OFF_NDEF_VAR_XP_MOD_AIR: usize = 0x4592d58;         // i32  (25 -> 15)
+const OFF_NDEF_VAR_XP_LEG_AIR: usize = 0x4592d88;         // i32  (25 -> 15)
+const OFF_NDEF_VAR_XP_RES_AIR: usize = 0x4592db8;         // i32  (50 -> 25)
+
+// v1.5: Smart Economy, Logistics Buffers, Fuel Discipline & Anti-Ally-Flooding (10 NDefines::NAI)
+const OFF_NDEF_SUPPLY_TRAIN_FAC: usize = 0x4595708;       // fp64 (120_000 -> 145_000)
+const OFF_NDEF_SUPPLY_TRUCK_BUF: usize = 0x45956f8;       // fp64 (150_000 -> 200_000)
+const OFF_NDEF_CONSTR_PRIO_REPAIR: usize = 0x4594dd8;     // fp64 (30_000 -> 55_000)
+const OFF_NDEF_FUEL_SAVE_DAYS: usize = 0x4594f08;         // i32  (30 -> 45)
+const OFF_NDEF_FUEL_EXIT_RATIO: usize = 0x4594f28;        // fp64 (60_000 -> 50_000)
+const OFF_NDEF_STOP_TRAIN_COMBAT: usize = 0x4593a48;      // fp64 (10_000 -> 5_000)
+const OFF_NDEF_MIO_ASSIGN_RAND: usize = 0x4595e88;        // i32  (3 -> 1)
+const OFF_NDEF_MOD_EQ_UPG_PASS: usize = 0x4595738;        // i32  (4 -> 8)
+const OFF_NDEF_MAX_SUPPLY_DIV: usize = 0x4593c48;         // fp64 (175_000 -> 200_000)
+const OFF_NDEF_ALLY_ASSIST_PCT: usize = 0x45951f8;        // fp64 (50_000 -> 75_000, verified @ 0x800433)
 
 // v1.1: Smart Airbase Expansion (CAIConstruction::GetBuildingQueuePrio + Air Coverage NDefines::NAI)
 const OFF_GET_BLDG_QUEUE_PRIO: usize = 0x74f4d0;
@@ -383,10 +413,22 @@ struct Sigaction {
 }
 
 #[repr(C)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[repr(C)]
 struct DlPhdrInfo {
     dlpi_addr: usize,
     dlpi_name: *const c_char,
-    dlpi_phdr: *const c_void,
+    dlpi_phdr: *const Elf64Phdr,
     dlpi_phnum: u16,
 }
 
@@ -757,13 +799,386 @@ static BLDG_DB_RESOLVED: AtomicBool = AtomicBool::new(false);
 static SUPPLY_HUB_LAST_HR: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 static AI_SUPPLY_HUBS_QUEUED: AtomicU64 = AtomicU64::new(0);
 
-// v1.4 Module 14: Native Empty-Tile Capture (CMoveCommand + CSession::Post, pocket-safe)
+// v1.4 -> v1.5 Module 14: Native Empty-Tile Capture v2 (CMoveCommand + CSession::Post, Hub/Port/VP targeting)
 static AI_CAPTURE_EMPTY_ENABLED: AtomicBool = AtomicBool::new(false);
 static AI_EMPTY_TILES_CAPTURED: AtomicU64 = AtomicU64::new(0);
+static AI_EMPTY_VIP_CAPTURES: AtomicU64 = AtomicU64::new(0);
 
 // v1.4 Module 17: Smart Naval Invasions & Strike Force Concentration
 static AI_SMART_NAVAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static AI_SMART_NAVAL_APPLIED: AtomicBool = AtomicBool::new(false);
+
+// v1.5 Module 20: Smart Air Concentration & Modern Air Upgrades
+static AI_SMART_AIR_ENABLED: AtomicBool = AtomicBool::new(false);
+static AI_SMART_AIR_APPLIED: AtomicBool = AtomicBool::new(false);
+
+// v1.5 Module 21: Smart Economy, Logistics Buffers, Fuel Discipline & Anti-Ally-Flooding
+static AI_SMART_ECONOMY_ENABLED: AtomicBool = AtomicBool::new(false);
+static AI_SMART_ECONOMY_APPLIED: AtomicBool = AtomicBool::new(false);
+
+// v1.5: Dynamic ELF PT_LOAD bounds & Patch-Resilient Runtime NDefines::NAI Auto-Resolver
+static MOD_TEXT_START: AtomicUsize = AtomicUsize::new(0);
+static MOD_TEXT_END: AtomicUsize = AtomicUsize::new(0);
+static MOD_RO_START: AtomicUsize = AtomicUsize::new(0);
+static MOD_RO_END: AtomicUsize = AtomicUsize::new(0);
+static MOD_DATA_START: AtomicUsize = AtomicUsize::new(0);
+static MOD_DATA_END: AtomicUsize = AtomicUsize::new(0);
+
+const NDEF_TABLE_CAP: usize = 8192;
+struct NDefEntry {
+    hash: AtomicU64,
+    glob: AtomicUsize,
+    helper: AtomicUsize,
+    is_nai: AtomicU8,
+}
+impl NDefEntry {
+    const fn new() -> Self {
+        Self {
+            hash: AtomicU64::new(0),
+            glob: AtomicUsize::new(0),
+            helper: AtomicUsize::new(0),
+            is_nai: AtomicU8::new(0),
+        }
+    }
+}
+static NDEF_TABLE: [NDefEntry; NDEF_TABLE_CAP] = [const { NDefEntry::new() }; NDEF_TABLE_CAP];
+static NDEF_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+static NDEF_FN_FP64: AtomicUsize = AtomicUsize::new(0);
+static NDEF_FN_I32: AtomicUsize = AtomicUsize::new(0);
+static NDEF_FN_F32: AtomicUsize = AtomicUsize::new(0);
+static NDEF_AUTO_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static NDEF_FALLBACK_USED: AtomicU64 = AtomicU64::new(0);
+static NDEF_SCANNED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+// v1.5: Unified Live Telemetry Log (`hoi4_accel.log` next to .so or $HOI4_ACCEL_LOG) + 30-day heartbeat
+static LOG_FILE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SESSION_START_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_HB_GAME_HRS: AtomicU32 = AtomicU32::new(0);
+static LAST_HB_WALL_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_HB_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LAST_HB_DAYS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+fn log_line(msg: &str) {
+    eprintln!("{}", msg);
+    if let Some(path) = LOG_FILE_PATH.get() {
+        let _guard = LOG_LOCK.lock().ok();
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(msg.as_bytes());
+            let _ = f.write_all(b"\n");
+        }
+    }
+}
+
+fn log_block(block: &str) {
+    eprint!("{}", block);
+    if let Some(path) = LOG_FILE_PATH.get() {
+        let _guard = LOG_LOCK.lock().ok();
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(block.as_bytes());
+        }
+    }
+}
+
+#[inline(always)]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NDefKind {
+    Fp64,
+    I32,
+    F32,
+}
+
+unsafe fn init_ndef_resolver_once() {
+    if NDEF_SCAN_DONE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let t_start = MOD_TEXT_START.load(Ordering::Acquire);
+    let t_end = MOD_TEXT_END.load(Ordering::Acquire);
+    let ro_start = MOD_RO_START.load(Ordering::Acquire);
+    let ro_end = MOD_RO_END.load(Ordering::Acquire);
+    let d_start = MOD_DATA_START.load(Ordering::Acquire);
+    let d_end = MOD_DATA_END.load(Ordering::Acquire);
+    if t_start == 0 || t_end <= t_start + 32 || ro_start == 0 || d_start == 0 {
+        return;
+    }
+
+    let h_anchor_fp64 = fnv1a_bytes(b"REDEPLOY_DISTANCE_VS_ORDER_SIZE");
+    let h_anchor_i32 = fnv1a_bytes(b"INVASION_COASTAL_PROVS_PER_ORDER");
+    let h_anchor_f32 = fnv1a_bytes(b"MAX_PATROL_TO_STRIKE_FORCE_RATIO");
+
+    let text = unsafe { std::slice::from_raw_parts(t_start as *const u8, t_end - t_start) };
+    let limit = text.len().saturating_sub(24);
+    let mut found = 0u64;
+    let mut i = 0usize;
+    while i < limit {
+        // Match Linux hoi4 define loader:
+        //   48 8d 35 <d1:i32>       lea str(%rip), %rsi
+        //   48 8d 15 <d2:i32>       lea glob(%rip), %rdx
+        //   48 8d 7d e0             lea -0x20(%rbp), %rdi
+        //   e8 <d3:i32>             call NDefineReadHelper
+        if text[i] == 0x48
+            && text[i + 1] == 0x8d
+            && text[i + 2] == 0x35
+            && text[i + 7] == 0x48
+            && text[i + 8] == 0x8d
+            && text[i + 9] == 0x15
+            && text[i + 14] == 0x48
+            && text[i + 15] == 0x8d
+            && text[i + 16] == 0x7d
+            && text[i + 17] == 0xe0
+            && text[i + 18] == 0xe8
+        {
+            let va = t_start + i;
+            let d1 = i32::from_le_bytes([text[i + 3], text[i + 4], text[i + 5], text[i + 6]]) as isize;
+            let d2 = i32::from_le_bytes([text[i + 10], text[i + 11], text[i + 12], text[i + 13]]) as isize;
+            let d3 = i32::from_le_bytes([text[i + 19], text[i + 20], text[i + 21], text[i + 22]]) as isize;
+            let str_addr = (va as isize).wrapping_add(7).wrapping_add(d1) as usize;
+            let glob_addr = (va as isize).wrapping_add(14).wrapping_add(d2) as usize;
+            let fn_addr = (va as isize).wrapping_add(23).wrapping_add(d3) as usize;
+
+            if str_addr >= ro_start
+                && str_addr + 80 <= ro_end
+                && glob_addr >= d_start
+                && glob_addr + 8 <= d_end
+                && fn_addr >= t_start
+                && fn_addr < t_end
+            {
+                let s_ptr = str_addr as *const u8;
+                let mut slen = 0usize;
+                let mut valid = true;
+                while slen < 78 {
+                    let b = unsafe { *s_ptr.add(slen) };
+                    if b == 0 {
+                        break;
+                    }
+                    if !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                        valid = false;
+                        break;
+                    }
+                    slen += 1;
+                }
+                if valid && slen >= 5 && slen < 78 {
+                    let name_bytes = unsafe { std::slice::from_raw_parts(s_ptr, slen) };
+                    let h = fnv1a_bytes(name_bytes);
+                    let is_nai = if str_addr >= ro_start + 5 {
+                        let pfx = unsafe { std::slice::from_raw_parts((str_addr - 5) as *const u8, 5) };
+                        u8::from(pfx == b"NAI::")
+                    } else {
+                        0
+                    };
+
+                    if h == h_anchor_fp64 {
+                        NDEF_FN_FP64.store(fn_addr, Ordering::Release);
+                    } else if h == h_anchor_i32 {
+                        NDEF_FN_I32.store(fn_addr, Ordering::Release);
+                    } else if h == h_anchor_f32 {
+                        NDEF_FN_F32.store(fn_addr, Ordering::Release);
+                    }
+
+                    let mut idx = (h as usize) & (NDEF_TABLE_CAP - 1);
+                    for _ in 0..32 {
+                        let slot = &NDEF_TABLE[idx];
+                        let cur = slot.hash.load(Ordering::Relaxed);
+                        if cur == 0 {
+                            slot.glob.store(glob_addr, Ordering::Relaxed);
+                            slot.helper.store(fn_addr, Ordering::Relaxed);
+                            slot.is_nai.store(is_nai, Ordering::Relaxed);
+                            slot.hash.store(h, Ordering::Release);
+                            found += 1;
+                            break;
+                        } else if cur == h {
+                            // Prefer NAI:: namespace entry if a name ever appears in multiple namespaces
+                            if is_nai != 0 && slot.is_nai.load(Ordering::Relaxed) == 0 {
+                                slot.glob.store(glob_addr, Ordering::Relaxed);
+                                slot.helper.store(fn_addr, Ordering::Relaxed);
+                                slot.is_nai.store(1, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        idx = (idx + 1) & (NDEF_TABLE_CAP - 1);
+                    }
+                }
+            }
+            i += 23;
+            continue;
+        }
+        i += 1;
+    }
+    NDEF_SCANNED_TOTAL.store(found, Ordering::Release);
+    log_line(&format!(
+        "[hoi4-rust-accel] NDefines Auto-Resolver: scanned {} defines (fp64_fn={:#x}, i32_fn={:#x}, f32_fn={:#x})",
+        found,
+        NDEF_FN_FP64.load(Ordering::Relaxed),
+        NDEF_FN_I32.load(Ordering::Relaxed),
+        NDEF_FN_F32.load(Ordering::Relaxed),
+    ));
+}
+
+unsafe fn resolve_ndef_addr(pie: usize, name: &str, kind: NDefKind, fallback_off: usize) -> usize {
+    unsafe { init_ndef_resolver_once() };
+    let expected_fn = match kind {
+        NDefKind::Fp64 => NDEF_FN_FP64.load(Ordering::Acquire),
+        NDefKind::I32 => NDEF_FN_I32.load(Ordering::Acquire),
+        NDefKind::F32 => NDEF_FN_F32.load(Ordering::Acquire),
+    };
+    if expected_fn != 0 {
+        let h = fnv1a_bytes(name.as_bytes());
+        let mut idx = (h as usize) & (NDEF_TABLE_CAP - 1);
+        for _ in 0..32 {
+            let slot = &NDEF_TABLE[idx];
+            let cur = slot.hash.load(Ordering::Acquire);
+            if cur == 0 {
+                break;
+            }
+            if cur == h {
+                if slot.helper.load(Ordering::Relaxed) == expected_fn {
+                    NDEF_AUTO_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                    return slot.glob.load(Ordering::Relaxed);
+                }
+                return 0; // Type changed in a newer patch — refuse unsafe write!
+            }
+            idx = (idx + 1) & (NDEF_TABLE_CAP - 1);
+        }
+    }
+    let fb = pie + fallback_off;
+    let d_start = MOD_DATA_START.load(Ordering::Acquire);
+    let d_end = MOD_DATA_END.load(Ordering::Acquire);
+    if d_start != 0 && (fb < d_start || fb + 8 > d_end) {
+        return 0;
+    }
+    NDEF_FALLBACK_USED.fetch_add(1, Ordering::Relaxed);
+    fb
+}
+
+#[inline(always)]
+unsafe fn ndef_raise_fp64(pie: usize, name: &str, off: usize, target: i64, require_pos: bool) -> usize {
+    let addr = unsafe { resolve_ndef_addr(pie, name, NDefKind::Fp64, off) };
+    if addr == 0 {
+        return 0;
+    }
+    let p = addr as *mut i64;
+    let cur = unsafe { *p };
+    if (!require_pos || cur > 0) && cur < target {
+        unsafe { *p = target };
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+unsafe fn ndef_lower_fp64(pie: usize, name: &str, off: usize, target: i64) -> usize {
+    let addr = unsafe { resolve_ndef_addr(pie, name, NDefKind::Fp64, off) };
+    if addr == 0 {
+        return 0;
+    }
+    let p = addr as *mut i64;
+    if unsafe { *p } > target {
+        unsafe { *p = target };
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+unsafe fn ndef_raise_i32(pie: usize, name: &str, off: usize, target: i32, require_pos: bool) -> usize {
+    let addr = unsafe { resolve_ndef_addr(pie, name, NDefKind::I32, off) };
+    if addr == 0 {
+        return 0;
+    }
+    let p = addr as *mut i32;
+    let cur = unsafe { *p };
+    if (!require_pos || cur > 0) && cur < target {
+        unsafe { *p = target };
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+unsafe fn ndef_lower_i32(pie: usize, name: &str, off: usize, target: i32) -> usize {
+    let addr = unsafe { resolve_ndef_addr(pie, name, NDefKind::I32, off) };
+    if addr == 0 {
+        return 0;
+    }
+    let p = addr as *mut i32;
+    if unsafe { *p } > target {
+        unsafe { *p = target };
+        1
+    } else {
+        0
+    }
+}
+
+unsafe fn maybe_log_live_heartbeat(gs: *const u8, now: u64) {
+    let raw_date = unsafe { *(gs.add(OFF_GS_CDATE_HOURS) as *const i32) };
+    let cur_hrs = raw_date.wrapping_sub(0x029c55c0) as u32;
+    if cur_hrs < 10_000_000 {
+        return; // before valid campaign date (~1936+)
+    }
+    let prev_hrs = LAST_HB_GAME_HRS.load(Ordering::Relaxed);
+    if prev_hrs == 0 || cur_hrs < prev_hrs || cur_hrs.saturating_sub(prev_hrs) > 8760 {
+        LAST_HB_GAME_HRS.store(cur_hrs, Ordering::Relaxed);
+        LAST_HB_WALL_NS.store(now, Ordering::Relaxed);
+        LAST_HB_FRAMES.store(FRAMES_RENDERED.load(Ordering::Relaxed), Ordering::Relaxed);
+        return;
+    }
+    let delta_hrs = cur_hrs - prev_hrs;
+    if delta_hrs < 720 {
+        return;
+    }
+    if LAST_HB_GAME_HRS
+        .compare_exchange(prev_hrs, cur_hrs, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let prev_ns = LAST_HB_WALL_NS.swap(now, Ordering::Relaxed);
+    let cur_frames = FRAMES_RENDERED.load(Ordering::Relaxed);
+    let prev_frames = LAST_HB_FRAMES.swap(cur_frames, Ordering::Relaxed);
+    let dt_s = (now.saturating_sub(prev_ns).max(1)) as f64 / 1e9;
+    let days = delta_hrs as f64 / 24.0;
+    LAST_HB_DAYS_TOTAL.fetch_add((delta_hrs / 24) as u64, Ordering::Relaxed);
+    let ms_day = (dt_s * 1000.0) / days;
+    let fps = cur_frames.saturating_sub(prev_frames) as f64 / dt_s;
+    let year = cur_hrs / 8760;
+    let doy = (cur_hrs % 8760) / 24 + 1;
+    let skip = MINOR_AI_SKIPPED.load(Ordering::Relaxed);
+    let exec = MINOR_AI_EXECUTED.load(Ordering::Relaxed);
+    let skip_pct = if skip + exec > 0 {
+        (skip as f64 * 100.0) / (skip + exec) as f64
+    } else {
+        0.0
+    };
+    log_line(&format!(
+        "[hoi4-rust-accel] Live 30d (Y{} D{:03}): {:.1} ms/day ({:.1} FPS) | empty_cap={} (vip={}) | supply_hubs={} | airbase={} | armor={} | peace={} | minor_skip={:.0}%",
+        year,
+        doy,
+        ms_day,
+        fps,
+        AI_EMPTY_TILES_CAPTURED.load(Ordering::Relaxed),
+        AI_EMPTY_VIP_CAPTURES.load(Ordering::Relaxed),
+        AI_SUPPLY_HUBS_QUEUED.load(Ordering::Relaxed),
+        AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
+        AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
+        PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
+        skip_pct,
+    ));
+}
 
 // v1.1 Module 14: Smart Airbase Expansion (CAIConstruction::GetBuildingQueuePrio + Air Coverage NDefines)
 static AI_SMART_AIRBASE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -850,11 +1265,22 @@ unsafe extern "C" fn hook_session_update(app: *mut u8) {
             {
                 unsafe { apply_ai_smart_naval_once(pie_for_state) };
             }
+            if AI_SMART_AIR_ENABLED.load(Ordering::Relaxed)
+                && !AI_SMART_AIR_APPLIED.load(Ordering::Relaxed)
+            {
+                unsafe { apply_ai_smart_air_once(pie_for_state) };
+            }
+            if AI_SMART_ECONOMY_ENABLED.load(Ordering::Relaxed)
+                && !AI_SMART_ECONOMY_APPLIED.load(Ordering::Relaxed)
+            {
+                unsafe { apply_ai_smart_economy_once(pie_for_state) };
+            }
             if AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed)
                 && !AI_SMART_PEACE_DEFINES_APPLIED.load(Ordering::Relaxed)
             {
                 unsafe { apply_ai_smart_peace_once(pie_for_state) };
             }
+            unsafe { maybe_log_live_heartbeat(gs, frame_start) };
         }
     }
     // Measure real frame-to-frame interval and real render duration (outside UpdateSession)
@@ -2146,19 +2572,20 @@ unsafe fn try_queue_wartime_supply_hub(ai_constr: *mut u8) {
     let total_queued = AI_SUPPLY_HUBS_QUEUED.fetch_add(1, Ordering::Relaxed) + 1;
     if total_queued <= 16 {
         let chosen_id = unsafe { *(chosen.add(OFF_PROV_ID) as *const i32) };
-        eprintln!(
+        log_line(&format!(
             "[hoi4-rust-accel] AI queued wartime supply_node #{} (tag_id={}, prov={}, starving_sector={}, fac={})",
             total_queued, tag_id, chosen_id, best_score, total_fac
-        );
+        ));
     }
 }
 
 // ============================================================================
-// v1.4 Module 14: Native Empty-Tile Capture (CMoveCommand + CSession::Post)
+// v1.4 -> v1.5 Module 14: Native Empty-Tile Capture v2 (CMoveCommand + CSession::Post)
 // Fixes frontline-balancing stalls in civil wars, Siberia, and Africa by
-// ordering idle, healthy (>= 35% org) land divisions into adjacent EMPTY enemy
-// provinces — strictly pocket-safe (>= 2 friendly divs in cur_prov OR zero
-// enemy-occupied provinces bordering the empty target).
+// ordering idle, healthy (>= 35% org) land divisions into the HIGHEST-VALUE
+// adjacent EMPTY enemy province (Supply Hub > Port > VP City > Flank/Encircle > Normal),
+// strictly pocket-safe (>= 2 friendly divs in cur_prov OR zero enemy-occupied
+// provinces bordering the empty target), with army-scaled daily cap (6/10/14).
 // ============================================================================
 #[inline(always)]
 unsafe fn is_enemy_tag_lin(pie: usize, country: *const u8, other_tag: i32) -> bool {
@@ -2178,6 +2605,12 @@ unsafe fn try_capture_empty_enemy_tiles(ai_constr: *mut u8) {
     if pie == 0 || ai_constr.is_null() {
         return;
     }
+    if !BLDG_DB_RESOLVED.load(Ordering::Acquire) {
+        unsafe { resolve_supply_buildings_once(pie) };
+    }
+    let supply_node = SUPPLY_NODE_BLDG_PTR.load(Ordering::Acquire) as *const u8;
+    let naval_base = NAVAL_BASE_BLDG_PTR.load(Ordering::Acquire) as *const u8;
+
     let gs = unsafe { *((pie + OFF_GAMESTATE_PTR) as *const *const u8) };
     if gs.is_null() {
         return;
@@ -2249,14 +2682,21 @@ unsafe fn try_capture_empty_enemy_tiles(ai_constr: *mut u8) {
     let move_ctor: MoveCmdCtorFn = unsafe { std::mem::transmute(pie + OFF_MOVE_CMD_CTOR) };
     let post_cmd: SessionPostFn = unsafe { std::mem::transmute(pie + OFF_SESSION_POST) };
 
-    const MAX_CAPTURES_PER_DAY: usize = 6;
-    let mut targeted_provs = [0i32; MAX_CAPTURES_PER_DAY];
-    let mut moved_from_provs = [0i32; MAX_CAPTURES_PER_DAY];
+    const MAX_CAP_BUF: usize = 16;
+    let max_captures: usize = if units_len >= 80 {
+        14
+    } else if units_len >= 40 {
+        10
+    } else {
+        6
+    };
+    let mut targeted_provs = [0i32; MAX_CAP_BUF];
+    let mut moved_from_provs = [0i32; MAX_CAP_BUF];
     let mut moved_cnt = 0usize;
 
     let ucap = (units_len as usize).min(1024);
     for i in 0..ucap {
-        if moved_cnt >= MAX_CAPTURES_PER_DAY {
+        if moved_cnt >= max_captures {
             break;
         }
         let unit = unsafe { *units_ptr.add(i) };
@@ -2322,6 +2762,13 @@ unsafe fn try_capture_empty_enemy_tiles(ai_constr: *mut u8) {
         if adj_ptr.is_null() || adj_len <= 0 {
             continue;
         }
+
+        // Score ALL safe adjacent empty enemy provinces and pick the highest-priority target
+        let mut best_nb_id: i32 = 0;
+        let mut best_score: i32 = -1;
+        let mut best_kind: &'static str = "";
+        let mut best_vp: i32 = 0;
+
         let acap = (adj_len as usize).min(32);
         for j in 0..acap {
             let adj = unsafe { adj_ptr.add(j * 0x30) };
@@ -2365,72 +2812,105 @@ unsafe fn try_capture_empty_enemy_tiles(ai_constr: *mut u8) {
                 continue;
             }
 
-            // Pocket-safety check: if only 1 friendly div in cur_prov, ensure no enemy-occupied
-            // land province borders the empty target (prevents lone divisions snaking into pockets)
-            if friendly_here < 2 {
-                let mut enemy_adj = false;
-                let nb_adj_ptr = unsafe { *(nb_sp.add(0x70) as *const *const u8) };
-                let nb_adj_len = unsafe { *(nb_sp.add(0x7c) as *const i32) };
-                if !nb_adj_ptr.is_null() && nb_adj_len > 0 {
-                    let ncap = (nb_adj_len as usize).min(32);
-                    for m in 0..ncap {
-                        let na = unsafe { nb_adj_ptr.add(m * 0x30) };
-                        if unsafe { *na.add(0x10) } == 4 {
-                            continue;
-                        }
-                        let nn_id = unsafe { *(na.add(0x08) as *const i32) };
-                        if nn_id <= 0 || nn_id == cur_id {
-                            continue;
-                        }
-                        let nn = unsafe { get_prov(gs, nn_id) };
-                        if nn.is_null() {
-                            continue;
-                        }
-                        let nn_sp = unsafe { *(nn.add(OFF_PROV_STATIC_DATA) as *const *const u8) };
-                        if nn_sp.is_null() || (unsafe { *nn_sp.add(0xd2) } & 1) == 0 {
-                            continue;
-                        }
-                        let nn_ctrl = unsafe { *(nn.add(OFF_PROV_CTRL_TAG) as *const i32) };
-                        if nn_ctrl > 0
-                            && nn_ctrl as u32 != tag_id
-                            && unsafe { has_units(nn, 1) } != 0
-                            && unsafe { is_enemy_tag_lin(pie, country, nn_ctrl) }
-                        {
-                            enemy_adj = true;
-                            break;
-                        }
+            // Inspect neighbors of the empty target for pocket-safety & flank/encircle value
+            let mut enemy_adj = false;
+            let nb_adj_ptr = unsafe { *(nb_sp.add(0x70) as *const *const u8) };
+            let nb_adj_len = unsafe { *(nb_sp.add(0x7c) as *const i32) };
+            if !nb_adj_ptr.is_null() && nb_adj_len > 0 {
+                let ncap = (nb_adj_len as usize).min(32);
+                for m in 0..ncap {
+                    let na = unsafe { nb_adj_ptr.add(m * 0x30) };
+                    if unsafe { *na.add(0x10) } == 4 {
+                        continue;
+                    }
+                    let nn_id = unsafe { *(na.add(0x08) as *const i32) };
+                    if nn_id <= 0 || nn_id == cur_id {
+                        continue;
+                    }
+                    let nn = unsafe { get_prov(gs, nn_id) };
+                    if nn.is_null() {
+                        continue;
+                    }
+                    let nn_sp = unsafe { *(nn.add(OFF_PROV_STATIC_DATA) as *const *const u8) };
+                    if nn_sp.is_null() || (unsafe { *nn_sp.add(0xd2) } & 1) == 0 {
+                        continue;
+                    }
+                    let nn_ctrl = unsafe { *(nn.add(OFF_PROV_CTRL_TAG) as *const i32) };
+                    if nn_ctrl > 0
+                        && nn_ctrl as u32 != tag_id
+                        && unsafe { has_units(nn, 1) } != 0
+                        && unsafe { is_enemy_tag_lin(pie, country, nn_ctrl) }
+                    {
+                        enemy_adj = true;
+                        break;
                     }
                 }
-                if enemy_adj {
-                    continue;
-                }
+            }
+            // Pocket-safety: lone division never steps next to occupied enemy provinces
+            if friendly_here < 2 && enemy_adj {
+                continue;
             }
 
-            // Construct, validate via CanExecute(0), and post native MP-safe CMoveCommand
-            let cmd = unsafe { op_new(MOVE_CMD_SIZE) };
-            if cmd.is_null() {
-                break;
+            let mut score: i32 = 10;
+            let mut kind: &'static str = "TILE";
+            let cont = unsafe { nb.add(OFF_PROV_BLDG_CONTAINER) };
+            let vp = unsafe { *(nb.add(OFF_PROV_VP) as *const i32) };
+            if !supply_node.is_null() && unsafe { get_bldg_level_in_prov(pie, supply_node, cont) } > 0 {
+                score += 1000;
+                kind = "HUB";
+            } else if !naval_base.is_null() && unsafe { get_bldg_level_in_prov(pie, naval_base, cont) } > 0 {
+                score += 800;
+                kind = "PORT";
             }
-            unsafe { move_ctor(cmd, unit, nb_id, 1, 2, 0, 0, 0, 0, 0) };
-            let cmd_vt = unsafe { *(cmd as *const *const usize) };
-            let can_exec: CmdCanExecFn = unsafe { std::mem::transmute(*cmd_vt.add(0x50 / 8)) };
-            if unsafe { can_exec(cmd, 0) } != 0 {
-                unsafe { post_cmd(cmd, tag_ptr) };
-                targeted_provs[moved_cnt] = nb_id;
-                moved_from_provs[moved_cnt] = cur_id;
-                moved_cnt += 1;
-                let tot = AI_EMPTY_TILES_CAPTURED.fetch_add(1, Ordering::Relaxed) + 1;
-                if tot <= 16 {
-                    eprintln!(
-                        "[hoi4-rust-accel] AI captured empty enemy tile #{} (tag_id={}, {} -> {}, friendly_here={})",
-                        tot, tag_id, cur_id, nb_id, friendly_here
-                    );
+            if vp > 0 {
+                score += 100 + (vp.saturating_mul(15)).min(500);
+                if kind == "TILE" {
+                    kind = "VP";
                 }
-                break;
-            } else {
-                let dtor: CmdDtorFn = unsafe { std::mem::transmute(*cmd_vt.add(0x08 / 8)) };
-                unsafe { dtor(cmd) };
             }
+            if enemy_adj && friendly_here >= 2 {
+                score += 50; // actively pinch/encircle enemy flank when covered
+            }
+
+            if score > best_score {
+                best_score = score;
+                best_nb_id = nb_id;
+                best_kind = kind;
+                best_vp = vp;
+            }
+        }
+
+        if best_nb_id <= 0 {
+            continue;
+        }
+
+        // Construct, validate via CanExecute(0), and post native MP-safe CMoveCommand
+        let cmd = unsafe { op_new(MOVE_CMD_SIZE) };
+        if cmd.is_null() {
+            break;
+        }
+        unsafe { move_ctor(cmd, unit, best_nb_id, 1, 2, 0, 0, 0, 0, 0) };
+        let cmd_vt = unsafe { *(cmd as *const *const usize) };
+        let can_exec: CmdCanExecFn = unsafe { std::mem::transmute(*cmd_vt.add(0x50 / 8)) };
+        if unsafe { can_exec(cmd, 0) } != 0 {
+            unsafe { post_cmd(cmd, tag_ptr) };
+            targeted_provs[moved_cnt] = best_nb_id;
+            moved_from_provs[moved_cnt] = cur_id;
+            moved_cnt += 1;
+            let is_vip = best_score >= 100;
+            if is_vip {
+                AI_EMPTY_VIP_CAPTURES.fetch_add(1, Ordering::Relaxed);
+            }
+            let tot = AI_EMPTY_TILES_CAPTURED.fetch_add(1, Ordering::Relaxed) + 1;
+            if tot <= 16 {
+                log_line(&format!(
+                    "[hoi4-rust-accel] AI captured empty enemy {} #{} (tag_id={}, {} -> {}, vp={}, friendly_here={})",
+                    best_kind, tot, tag_id, cur_id, best_nb_id, best_vp, friendly_here
+                ));
+            }
+        } else {
+            let dtor: CmdDtorFn = unsafe { std::mem::transmute(*cmd_vt.add(0x08 / 8)) };
+            unsafe { dtor(cmd) };
         }
     }
 }
@@ -2457,69 +2937,23 @@ unsafe fn apply_ai_smart_supply_once(pie: usize) {
         return;
     }
     unsafe { resolve_supply_buildings_once(pie) };
+    let mut changed = 0usize;
     unsafe {
-        let freq_ptr = (pie + OFF_NDEF_SUPPLY_FREQ_HRS) as *mut i32;
-        let sat_ptr = (pie + OFF_NDEF_SUPPLY_SAT_THR) as *mut i64;
-        let mot_freq_ptr = (pie + OFF_NDEF_SUPPLY_MOT_FREQ) as *mut i32;
-        let div_mot_ptr = (pie + OFF_NDEF_DIV_SUPPLY_MOT) as *mut i64;
-        let prio_hub_ptr = (pie + OFF_NDEF_PRIO_SUPPLY_BLDG) as *mut i64;
-        let prio_rail_ptr = (pie + OFF_NDEF_PRIO_RAILWAY) as *mut i64;
-        let depth_ptr = (pie + OFF_NDEF_SUPPLY_MAX_DEPTH) as *mut i64;
-        let crisis_ptr = (pie + OFF_NDEF_SUPPLY_CRISIS_LIM) as *mut i64;
-
-        let old_freq = *freq_ptr;
-        let old_sat = *sat_ptr;
-        let old_mfreq = *mot_freq_ptr;
-        let old_dmot = *div_mot_ptr;
-        let old_hub = *prio_hub_ptr;
-        let old_rail = *prio_rail_ptr;
-        let old_depth = *depth_ptr;
-        let old_crisis = *crisis_ptr;
-
-        // Sanity guard: only touch if defines look initialized (> 0)
-        if old_freq > 0 && old_sat > 0 && old_hub > 0 && old_rail > 0 {
-            if old_freq > 24 {
-                *freq_ptr = 24; // Check supply bottlenecks daily (24h) instead of weekly (168h)
-            }
-            if old_sat > 65_000 {
-                *sat_ptr = 65_000; // Proactively upgrade strained railways at 65% node saturation (vanilla 85%)
-            }
-            if old_mfreq > 24 {
-                *mot_freq_ptr = 24; // Evaluate supply motorization daily (24h) instead of 52h
-            }
-            if old_dmot > 0 && old_dmot < 95_000 {
-                *div_mot_ptr = 95_000; // Proactively motorize hubs with trucks at 95% supply (vanilla 80%)
-            }
-            if old_hub < 450_000 {
-                *prio_hub_ptr = 450_000; // Boost Supply Hub / Port construction prio 1.10 -> 4.50
-            }
-            if old_rail < 800_000 {
-                *prio_rail_ptr = 800_000; // Boost Railway construction prio 4.00 -> 8.00
-            }
-            if old_depth > 0 && old_depth < 900_000 {
-                *depth_ptr = 900_000; // Expand AI supply-node BFS search depth 5 -> 9
-            }
-            if old_crisis > 0 && old_crisis < 25_000 {
-                *crisis_ptr = 25_000; // React to low-supply fronts at 25% supply instead of 10%
-            }
-            eprintln!(
-                "[hoi4-rust-accel] AI Smart Supply v2 active: freq={}h->{}h, sat={:.2}->{:.2}, mot_ratio={:.2}->{:.2}, hub_prio={:.2}->{:.2}, rail_prio={:.2}->{:.2}, bfs_depth={:.0}->{:.0}, supply_node_ptr={:#x}",
-                old_freq,
-                *freq_ptr,
-                old_sat as f64 / 100_000.0,
-                *sat_ptr as f64 / 100_000.0,
-                old_dmot as f64 / 100_000.0,
-                *div_mot_ptr as f64 / 100_000.0,
-                old_hub as f64 / 100_000.0,
-                *prio_hub_ptr as f64 / 100_000.0,
-                old_rail as f64 / 100_000.0,
-                *prio_rail_ptr as f64 / 100_000.0,
-                old_depth as f64 / 100_000.0,
-                *depth_ptr as f64 / 100_000.0,
-                SUPPLY_NODE_BLDG_PTR.load(Ordering::Relaxed),
-            );
-        }
+        changed += ndef_lower_i32(pie, "UPDATE_SUPPLY_BOTTLENECKS_FREQUENCY_HOURS", OFF_NDEF_SUPPLY_FREQ_HRS, 24);
+        changed += ndef_lower_fp64(pie, "FIX_SUPPLY_BOTTLENECK_SATURATION_THRESHOLD", OFF_NDEF_SUPPLY_SAT_THR, 65_000);
+        changed += ndef_lower_i32(pie, "UPDATE_SUPPLY_MOTORIZATION_FREQUENCY_HOURS", OFF_NDEF_SUPPLY_MOT_FREQ, 24);
+        changed += ndef_raise_fp64(pie, "DIVISION_SUPPLY_RATIO_TO_MOTORIZE", OFF_NDEF_DIV_SUPPLY_MOT, 95_000, true);
+        changed += ndef_raise_fp64(pie, "CONSTRUCTION_PRIO_SUPPLY_BUILDING", OFF_NDEF_PRIO_SUPPLY_BLDG, 450_000, true);
+        changed += ndef_raise_fp64(pie, "CONSTRUCTION_PRIO_RAILWAY", OFF_NDEF_PRIO_RAILWAY, 800_000, true);
+        changed += ndef_raise_fp64(pie, "AI_THEATRE_SEARCH_SUPPLY_NODE_MAX_DEPTH", OFF_NDEF_SUPPLY_MAX_DEPTH, 900_000, true);
+        changed += ndef_raise_fp64(pie, "AI_THEATRE_SUPPLY_CRISIS_LIMIT", OFF_NDEF_SUPPLY_CRISIS_LIM, 25_000, true);
     }
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Smart Supply v3 active: {}/8 supply defines tuned | supply_node_ptr={:#x}, naval_base_ptr={:#x}",
+        changed,
+        SUPPLY_NODE_BLDG_PTR.load(Ordering::Relaxed),
+        NAVAL_BASE_BLDG_PTR.load(Ordering::Relaxed),
+    ));
 }
 
 // ============================================================================
@@ -2560,27 +2994,21 @@ unsafe fn apply_ai_smart_airbase_once(pie: usize) {
         return;
     }
     let mut updated = 0usize;
-    let mut raise_fp64 = |off: usize, target: i64| {
-        let p = (pie + off) as *mut i64;
-        let cur = unsafe { *p };
-        if cur > 0 && cur < target {
-            unsafe { *p = target };
-            updated += 1;
-        }
-    };
-    raise_fp64(OFF_NDEF_WANTED_PLANES_FAC, 75_000);     // 0.50 -> 0.75
-    raise_fp64(OFF_NDEF_AIR_COV_STAY_PUT, 75_000);      // 0.50 -> 0.75 (Sheep AI: rebase closer when coverage < 75%)
-    raise_fp64(OFF_NDEF_OUR_COMBATS_AIR, 45_000_000);   // 155 -> 450 (focus air & base demand on active combats)
-    raise_fp64(OFF_NDEF_FIGHTERS_PER_PLN, 200_000);     // 1.0 -> 2.0
-    raise_fp64(OFF_NDEF_DEF_SUPPLY_AIR, 900_000);       // 4.0 -> 9.0 (Sheep AI: protect supply hubs from logistics bombing)
-    eprintln!(
+    unsafe {
+        updated += ndef_raise_fp64(pie, "AI_WANTED_LAND_BASED_PLANES_FACTOR", OFF_NDEF_WANTED_PLANES_FAC, 75_000, true);
+        updated += ndef_raise_fp64(pie, "AI_AIR_MISSION_COVERAGE_TO_STAY_PUT", OFF_NDEF_AIR_COV_STAY_PUT, 75_000, true);
+        updated += ndef_raise_fp64(pie, "LAND_COMBAT_OUR_COMBATS_AIR_IMPORTANCE", OFF_NDEF_OUR_COMBATS_AIR, 45_000_000, true);
+        updated += ndef_raise_fp64(pie, "LAND_COMBAT_FIGHTERS_PER_PLANE", OFF_NDEF_FIGHTERS_PER_PLN, 200_000, true);
+        updated += ndef_raise_fp64(pie, "LAND_DEFENSE_SUPPLY_HUB_IMPORTANCE", OFF_NDEF_DEF_SUPPLY_AIR, 900_000, true);
+    }
+    log_line(&format!(
         "[hoi4-rust-accel] AI Smart Airbase active: air_base queue prio 3.2x (0.50->1.60) + {}/5 air-coverage defines tuned",
         updated
-    );
+    ));
 }
 
 // ============================================================================
-// v1.1 -> v1.2 Module 15: Tactical Prudence, Equipment Conservation & AIFC Spearheads
+// v1.1 -> v1.5 Module 15: Tactical Prudence, Equipment Conservation & AIFC Spearheads
 // Strictly adjusts NDefines::NAI decision weights (zero player/combat cheats).
 // Never raises PLAN_ATTACK_MIN_STRENGTH so empty-tile advances are never blocked!
 // ============================================================================
@@ -2591,110 +3019,86 @@ unsafe fn apply_ai_tactical_prudence_once(pie: usize) {
     {
         return;
     }
-    let sanity_def = unsafe { *((pie + OFF_NDEF_ATK_HEAVY_DEF_LIM) as *const i64) };
-    let sanity_enc = unsafe { *((pie + OFF_NDEF_ENCIRCLE_DISC_HRS) as *const i32) };
-    if sanity_def <= 0 || sanity_enc <= 0 {
+    let p_sdef = unsafe { resolve_ndef_addr(pie, "ATTACK_HEAVILY_DEFENDED_LIMIT", NDefKind::Fp64, OFF_NDEF_ATK_HEAVY_DEF_LIM) };
+    let p_senc = unsafe { resolve_ndef_addr(pie, "HOURS_BETWEEN_ENCIRCLEMENT_DISCOVERY", NDefKind::I32, OFF_NDEF_ENCIRCLE_DISC_HRS) };
+    if p_sdef == 0 || p_senc == 0 || unsafe { *(p_sdef as *const i64) } <= 0 || unsafe { *(p_senc as *const i32) } <= 0 {
         return;
     }
 
-    let raise_fp64 = |off: usize, min_target: i64| -> usize {
-        let p = (pie + off) as *mut i64;
-        if unsafe { *p } < min_target {
-            unsafe { *p = min_target };
-            1
-        } else {
-            0
-        }
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, false) }
     };
-    let lower_fp64 = |off: usize, max_target: i64| -> usize {
-        let p = (pie + off) as *mut i64;
-        if unsafe { *p } > max_target {
-            unsafe { *p = max_target };
-            1
-        } else {
-            0
-        }
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
     };
-    let raise_i32 = |off: usize, min_target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } < min_target {
-            unsafe { *p = min_target };
-            1
-        } else {
-            0
-        }
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, false) }
     };
-    let lower_i32 = |off: usize, max_target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } > max_target {
-            unsafe { *p = max_target };
-            1
-        } else {
-            0
-        }
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
     };
 
     let mut changed = 0usize;
     // 1. Stop suicidal attacks into defended stacks & abort losing meatgrinders in 12h (never blocks empty tiles!)
-    changed += raise_fp64(OFF_NDEF_ATK_HEAVY_DEF_LIM, 95_000);   // 0.50 -> 0.95 (refuse bad odds vs fortified/entrenched tiles; empty tile def=0!)
-    changed += raise_fp64(OFF_NDEF_PLAN_VAL_EXECUTE, -15_000);   // -0.50 -> -0.15 (stop launching hopeless front-wide suicide plans)
-    changed += lower_fp64(OFF_NDEF_LOC_BAL_ADVANCE, 0);          // >0   -> 0.00 (Sheep AI: step into empty/weak tiles without hesitation)
-    changed += raise_fp64(OFF_NDEF_STR_UNIT_WEAK, 50_000);       // 0.30 -> 0.50 (mark under-equipped divisions weak before they melt)
-    changed += raise_fp64(OFF_NDEF_ORG_UNIT_WEAK, 35_000);       // 0.25 -> 0.35
-    changed += lower_fp64(OFF_NDEF_PLAN_WEAK_ABORT, 45_000);     // 0.65 -> 0.45 (abort offensive plans once 45% of army drops below 50% str)
-    changed += lower_fp64(OFF_NDEF_CANCEL_DISADV_RAT, 115_000);  // 1.50 -> 1.15 (abort losing combats fast)
-    changed += lower_i32(OFF_NDEF_CANCEL_MIN_DUR_HR, 12);        // 48h  -> 12h  (save guns instead of grinding 2 days into forts)
-    changed += raise_fp64(OFF_NDEF_DESP_WEAK_STR_LIM, 65_000);   // 0.35 -> 0.65
+    changed += raise_fp64("ATTACK_HEAVILY_DEFENDED_LIMIT", OFF_NDEF_ATK_HEAVY_DEF_LIM, 95_000);
+    changed += raise_fp64("PLAN_VALUE_TO_EXECUTE", OFF_NDEF_PLAN_VAL_EXECUTE, -15_000);
+    changed += lower_fp64("LOCATION_BALANCE_TO_ADVANCE", OFF_NDEF_LOC_BAL_ADVANCE, 0);
+    changed += raise_fp64("STR_UNIT_WEAK", OFF_NDEF_STR_UNIT_WEAK, 50_000);
+    changed += raise_fp64("ORG_UNIT_WEAK", OFF_NDEF_ORG_UNIT_WEAK, 35_000);
+    changed += lower_fp64("PLAN_FACTION_WEAK_TO_ABORT", OFF_NDEF_PLAN_WEAK_ABORT, 45_000);
+    changed += lower_fp64("CANCEL_COMBAT_DISADVANTAGE_RATIO", OFF_NDEF_CANCEL_DISADV_RAT, 115_000);
+    changed += lower_i32("CANCEL_COMBAT_MIN_DURATION_HOURS", OFF_NDEF_CANCEL_MIN_DUR_HR, 12);
+    changed += raise_fp64("DESPERATE_AI_WEAK_UNIT_STR_LIMIT", OFF_NDEF_DESP_WEAK_STR_LIM, 65_000);
 
     // 2. Equipment Stockpile Discipline (prevent deep negative rifle/equipment death spiral without starving tank factories!)
-    changed += raise_fp64(OFF_NDEF_MIN_FIELD_STR_BLD, 78_000);   // 0.70 -> 0.78 (v1.3: softened from 0.88 so mid-war tank training continues)
-    changed += raise_fp64(OFF_NDEF_START_TRAIN_EQ, 85_000);      // 0.40 -> 0.85
-    changed += raise_fp64(OFF_NDEF_STOP_TRAIN_EQ, 75_000);       // 0.25 -> 0.75 (stop exercising & burning equipment when stockpile < 75%)
-    changed += raise_fp64(OFF_NDEF_DEPLOY_MIN_EQ_WAR, 90_000);   // 0.85 -> 0.90 (avoid deploying half-equipped divisions into combat)
-    changed += lower_fp64(OFF_NDEF_PROD_EQ_SURPLUS, 55_000);     // 0.80 -> 0.55 (v1.3: stop hoarding 100% surplus rifles, freeing mils for armor!)
+    changed += raise_fp64("MIN_FIELD_STRENGTH_TO_BUILD_UNITS", OFF_NDEF_MIN_FIELD_STR_BLD, 78_000);
+    changed += raise_fp64("START_TRAINING_EQUIPMENT_LEVEL", OFF_NDEF_START_TRAIN_EQ, 85_000);
+    changed += raise_fp64("STOP_TRAINING_EQUIPMENT_LEVEL", OFF_NDEF_STOP_TRAIN_EQ, 75_000);
+    changed += raise_fp64("DEPLOY_MIN_EQUIPMENT_WAR_FACTOR", OFF_NDEF_DEPLOY_MIN_EQ_WAR, 90_000);
+    changed += lower_fp64("PRODUCTION_EQUIPMENT_SURPLUS_FACTOR", OFF_NDEF_PROD_EQ_SURPLUS, 55_000);
 
-    // 3. Smarter front assessment & terrain discipline (gentle entrenchment weight so divisions stay fluid)
-    changed += raise_fp64(OFF_NDEF_FRONT_EVAL_ACC, 150_000);     // 1.00 -> 1.50 (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_FRONT_EVAL_AIR, 200_000);     // 1.00 -> 2.00 (Sheep AI: respect air superiority)
-    changed += raise_fp64(OFF_NDEF_FRONT_EVAL_SUPLCK, 150_000);  // 1.00 -> 1.50 (Sheep AI: avoid overstacking low-supply pockets)
-    changed += raise_fp64(OFF_NDEF_TERRAIN_IMPORT, 1_000_000);   // >= 10.0
-    changed += lower_fp64(OFF_NDEF_TANKS_MOUNTAINS, -1_500_000); // <= -15.0 (Sheep AI: keep tanks out of mountains)
-    changed += lower_fp64(OFF_NDEF_TANKS_JUNGLE, -2_000_000);    // <= -20.0 (Sheep AI: keep tanks out of jungles)
-    changed += raise_fp64(OFF_NDEF_ENTRENCH_WEIGHT, 220_000);    // 2.0  -> 2.2  (v1.2+: lowered from 4.0 to stop gluing divisions in place)
+    // 3. Smarter front assessment & terrain discipline
+    changed += raise_fp64("FRONT_EVAL_UNIT_ACCURACY", OFF_NDEF_FRONT_EVAL_ACC, 150_000);
+    changed += raise_fp64("FRONT_EVAL_UNIT_AIR_SUP_IMPACT", OFF_NDEF_FRONT_EVAL_AIR, 200_000);
+    changed += raise_fp64("FRONT_EVAL_UNIT_SUPPLY_AND_ORG_LACK_IMPACT", OFF_NDEF_FRONT_EVAL_SUPLCK, 150_000);
+    changed += raise_fp64("UNIT_ASSIGNMENT_TERRAIN_IMPORTANCE", OFF_NDEF_TERRAIN_IMPORT, 1_000_000);
+    changed += lower_fp64("ASSIGN_TANKS_TO_MOUNTAINS", OFF_NDEF_TANKS_MOUNTAINS, -1_500_000);
+    changed += lower_fp64("ASSIGN_TANKS_TO_JUNGLE", OFF_NDEF_TANKS_JUNGLE, -2_000_000);
+    changed += raise_fp64("ENTRENCHMENT_WEIGHT", OFF_NDEF_ENTRENCH_WEIGHT, 220_000);
 
     // 4. Daily pocket/bulge detection & UNBLOCKED empty-tile micro capture
-    changed += lower_i32(OFF_NDEF_ENCIRCLE_DISC_HRS, 24);        // 72h  -> 24h (daily encirclement discovery)
-    changed += raise_fp64(OFF_NDEF_BULGE_LOW_CUTOFF, 120_000);   // 0.95 -> 1.20 (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_BULGE_HIGH_CUTOFF, 180_000);  // 1.50 -> 1.80 (Sheep AI)
-    changed += lower_i32(OFF_NDEF_CUTOFF_EDGE_PROX, 1);          // 2    -> 1    (Sheep AI)
-    changed += raise_i32(OFF_NDEF_MAX_MICRO_ATKS, 10);           // 3    -> 10   (v1.3: grab all open gaps along inactive/active fronts)
-    changed += lower_fp64(OFF_NDEF_MICRO_INACT_VAL, -100_000);   // 0.25 -> -1.00 (v1.3: kills dead-zone against PLAN_VALUE_TO_EXECUTE; occupied tiles still require superiority!)
+    changed += lower_i32("HOURS_BETWEEN_ENCIRCLEMENT_DISCOVERY", OFF_NDEF_ENCIRCLE_DISC_HRS, 24);
+    changed += raise_fp64("FRONT_BULGE_RATIO_LOWER_CUTOFF", OFF_NDEF_BULGE_LOW_CUTOFF, 120_000);
+    changed += raise_fp64("FRONT_BULGE_RATIO_UPPER_CUTOFF", OFF_NDEF_BULGE_HIGH_CUTOFF, 180_000);
+    changed += lower_i32("FRONT_CUTOFF_MIN_EDGE_PROXIMITY", OFF_NDEF_CUTOFF_EDGE_PROX, 1);
+    changed += raise_i32("MAX_MICRO_ATTACKS_PER_ORDER", OFF_NDEF_MAX_MICRO_ATKS, 10);
+    changed += lower_fp64("MIN_PLAN_VALUE_TO_MICRO_INACTIVE", OFF_NDEF_MICRO_INACT_VAL, -100_000);
 
-    // 5. Armored/Shock Force Concentration (AIFC — Sheep AI / Discord AI spearheads)
-    changed += lower_i32(OFF_NDEF_AIFC_UPD_DAYS, 4);             // 5d   -> 4d
-    changed += raise_fp64(OFF_NDEF_AIFC_UNIT_RATIO, 22_000);     // 0.15 -> 0.22 (22% shock spearhead allocation)
-    changed += raise_fp64(OFF_NDEF_AIFC_ACTIVATE_ORG, 30_000);   // 0.20 -> 0.30 (v1.2+: balanced from 0.42 so spearheads actually roll)
-    changed += lower_i32(OFF_NDEF_AIFC_NUDGE_DAYS, 10);          // 15d  -> 10d
-    changed += raise_fp64(OFF_NDEF_AIFC_HARDNESS, 80_000_000);   // 300  -> 800  (Sheep AI: pack armor/mech into spearheads)
-    changed += raise_fp64(OFF_NDEF_AIFC_ARMOR, 8_000_000);       // 30   -> 80   (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_SOFT_ATK, 1_200_000);    // 6    -> 12   (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_HARD_ATK, 1_600_000);    // 8    -> 16   (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_EXPERIENCE, 50_000_000); // 300  -> 500  (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_TGT_SUPPLY, 3_000_000);  // 20   -> 30   (Sheep AI: aim spearheads at enemy supply hubs)
-    changed += raise_fp64(OFF_NDEF_AIFC_TGT_PORT, 1_500_000);    // 10   -> 15   (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_TGT_PORT_LVL, 200_000);  // 1    -> 2    (Sheep AI)
-    changed += raise_fp64(OFF_NDEF_AIFC_COST_MTN, 400_000);      // 3.0  -> 4.0  (Sheep AI: route spearheads around mountains)
+    // 5. Armored/Shock Force Concentration (AIFC spearheads)
+    changed += lower_i32("AIFC_UPDATE_FREQUENCY_DAYS", OFF_NDEF_AIFC_UPD_DAYS, 4);
+    changed += raise_fp64("AIFC_UNIT_RATIO_BASE", OFF_NDEF_AIFC_UNIT_RATIO, 22_000);
+    changed += raise_fp64("AIFC_ACTIVATE_AVG_ORG_RATIO_THRESHOLD", OFF_NDEF_AIFC_ACTIVATE_ORG, 30_000);
+    changed += lower_i32("AIFC_UNIT_NUDGE_FREQUENCY_DAYS", OFF_NDEF_AIFC_NUDGE_DAYS, 10);
+    changed += raise_fp64("AIFC_UNIT_OFFENSIVE_SCORE_FACTOR_HARDNESS", OFF_NDEF_AIFC_HARDNESS, 80_000_000);
+    changed += raise_fp64("AIFC_UNIT_OFFENSIVE_SCORE_FACTOR_ARMOR", OFF_NDEF_AIFC_ARMOR, 8_000_000);
+    changed += raise_fp64("AIFC_UNIT_OFFENSIVE_SCORE_FACTOR_SOFT_ATTACK", OFF_NDEF_AIFC_SOFT_ATK, 1_200_000);
+    changed += raise_fp64("AIFC_UNIT_OFFENSIVE_SCORE_FACTOR_HARD_ATTACK", OFF_NDEF_AIFC_HARD_ATK, 1_600_000);
+    changed += raise_fp64("AIFC_UNIT_OFFENSIVE_SCORE_FACTOR_EXPERIENCE", OFF_NDEF_AIFC_EXPERIENCE, 50_000_000);
+    changed += raise_fp64("AIFC_TARGET_SUPPLY_HUB_BASE_SCORE", OFF_NDEF_AIFC_TGT_SUPPLY, 3_000_000);
+    changed += raise_fp64("AIFC_TARGET_NAVAL_BASE_BASE_SCORE", OFF_NDEF_AIFC_TGT_PORT, 1_500_000);
+    changed += raise_fp64("AIFC_TARGET_NAVAL_BASE_SCORE_PER_LEVEL", OFF_NDEF_AIFC_TGT_PORT_LVL, 200_000);
+    changed += raise_fp64("AIFC_PATH_COST_TRN_MOUNTAINS", OFF_NDEF_AIFC_COST_MTN, 400_000);
 
     // 6. Anti-Frontline-Shuffling (v1.4.1: stop ripping divisions across fronts and zeroing org!)
-    changed += lower_fp64(OFF_NDEF_REASSIGN_FRONT, 20_000);        // 0.50 -> 0.20
-    changed += lower_fp64(OFF_NDEF_REASSIGN_FRONT_COMBAT, 5_000);  // 0.20 -> 0.05 (never yank active combat divs)
-    changed += lower_fp64(OFF_NDEF_REDEPLOY_DIST_VS_ORD, 50_000);  // 1.00 -> 0.50 (require path > 2x order_size before strat-redeploy; safe against path.len==1 underflow)
+    changed += lower_fp64("REASSIGN_TO_ANOTHER_FRONT_FACTOR", OFF_NDEF_REASSIGN_FRONT, 20_000);
+    changed += lower_fp64("REASSIGN_TO_ANOTHER_FRONT_IF_IN_COMBAT_FACTOR", OFF_NDEF_REASSIGN_FRONT_COMBAT, 5_000);
+    changed += lower_fp64("REDEPLOY_DISTANCE_VS_ORDER_SIZE", OFF_NDEF_REDEPLOY_DIST_VS_ORD, 50_000);
 
-    eprintln!(
+    log_line(&format!(
         "[hoi4-rust-accel] AI Tactical Prudence v4 active ({}/43 NAI defines tuned; empty_tile_patch={}, anti_shuffle=1)",
         changed,
         EMPTY_TILE_FIX_APPLIED.load(Ordering::Relaxed)
-    );
+    ));
 }
 
 // ============================================================================
@@ -2709,70 +3113,141 @@ unsafe fn apply_ai_smart_naval_once(pie: usize) {
         return;
     }
     let mut changed = 0usize;
-    let raise_fp64 = |off: usize, target: i64| -> usize {
-        let p = (pie + off) as *mut i64;
-        if unsafe { *p } > 0 && unsafe { *p } < target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
     };
-    let lower_fp64 = |off: usize, target: i64| -> usize {
-        let p = (pie + off) as *mut i64;
-        if unsafe { *p } > target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
     };
-    let raise_i32 = |off: usize, target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } > 0 && unsafe { *p } < target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
     };
-    let lower_i32 = |off: usize, target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } > target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
     };
 
-    // 1. Smart Naval Invasions (target ports, require >= 60% ready & 65% org, abort suicide beaches in 5d)
-    changed += lower_fp64(OFF_NDEF_INV_NO_PORT_FAC, 5_000);       // 0.30 -> 0.05 (strongly avoid portless suicide landings)
-    changed += raise_fp64(OFF_NDEF_INV_MIN_PLAN_VAL, 45_000);     // 0.30 -> 0.45
-    changed += raise_fp64(OFF_NDEF_INV_MIN_ORG_FAC, 65_000);      // 0.40 -> 0.65
-    changed += raise_fp64(OFF_NDEF_INV_MIN_UNITS_RDY, 60_000);    // 0.25 -> 0.60 (never launch with 25% of planned force)
-    changed += raise_fp64(OFF_NDEF_INV_UNITS_MIN_PLAN, 85_000);   // 0.75 -> 0.85
-    changed += lower_fp64(OFF_NDEF_INV_CANCEL_DISADV, 180_000);   // 3.50 -> 1.80
-    changed += lower_i32(OFF_NDEF_INV_CANCEL_MIN_HRS, 120);       // 720h -> 120h (5 days instead of 30)
-    changed += raise_i32(OFF_NDEF_INV_FAILED_AVOID, 120);         // 60d  -> 120d
-    changed += lower_fp64(OFF_NDEF_INV_FAILED_PORT_FAC, 35_000);  // 0.66 -> 0.35
-    changed += raise_i32(OFF_NDEF_INV_COASTAL_PER_ORD, 40);       // 24   -> 40 (concentrate into larger landings)
+    // 1. Smart Naval Invasions
+    changed += lower_fp64("INVASION_TARGET_NO_PORT_FACTOR", OFF_NDEF_INV_NO_PORT_FAC, 5_000);
+    changed += raise_fp64("MIN_INVASION_PLAN_VALUE_TO_EXECUTE", OFF_NDEF_INV_MIN_PLAN_VAL, 45_000);
+    changed += raise_fp64("MIN_INVASION_ORG_FACTOR_TO_EXECUTE", OFF_NDEF_INV_MIN_ORG_FAC, 65_000);
+    changed += raise_fp64("MIN_INVASION_UNITS_READY_TO_EXECUTE", OFF_NDEF_INV_MIN_UNITS_RDY, 60_000);
+    changed += raise_fp64("INVASION_UNITS_READY_AT_MIN_PLAN", OFF_NDEF_INV_UNITS_MIN_PLAN, 85_000);
+    changed += lower_fp64("CANCEL_INVASION_COMBAT_DISADVANTAGE_RATIO", OFF_NDEF_INV_CANCEL_DISADV, 180_000);
+    changed += lower_i32("CANCEL_INVASION_COMBAT_MIN_DURATION_HOURS", OFF_NDEF_INV_CANCEL_MIN_HRS, 120);
+    changed += raise_i32("FAILED_INVASION_AVOID_DURATION", OFF_NDEF_INV_FAILED_AVOID, 120);
+    changed += lower_fp64("FAILED_INVASION_PORT_PRIO_FACTOR", OFF_NDEF_INV_FAILED_PORT_FAC, 35_000);
+    changed += raise_i32("INVASION_COASTAL_PROVS_PER_ORDER", OFF_NDEF_INV_COASTAL_PER_ORD, 40);
 
     // 2. Strike Force & Battle Fleet Concentration
-    changed += raise_i32(OFF_NDEF_NAVY_PREF_MAX_SIZE, 60);        // 25 -> 60
-    changed += raise_i32(OFF_NDEF_CAP_TF_MAX_CAP, 16);            // 12 -> 16
-    changed += raise_i32(OFF_NDEF_SCR_TF_MAX_SHIP, 24);           // 12 -> 24
-    changed += lower_i32(OFF_NDEF_STRIKE_RECALC_DAYS, 3);         // 5d -> 3d
-    let p_patrol = (pie + OFF_NDEF_MAX_PATROL_STRIKE_R) as *mut f32;
-    if unsafe { *p_patrol } > 2.0f32 {
-        unsafe { *p_patrol = 2.0f32 }; // 4.0 -> 2.0 (keep more ships in main Strike Force)
-        changed += 1;
+    changed += raise_i32("NAVY_PREFERED_MAX_SIZE", OFF_NDEF_NAVY_PREF_MAX_SIZE, 60);
+    changed += raise_i32("CAPITAL_TASKFORCE_MAX_CAPITAL_COUNT", OFF_NDEF_CAP_TF_MAX_CAP, 16);
+    changed += raise_i32("SCREEN_TASKFORCE_MAX_SHIP_COUNT", OFF_NDEF_SCR_TF_MAX_SHIP, 24);
+    changed += lower_i32("STRIKE_FORCE_TARGET_RECALC_DAYS", OFF_NDEF_STRIKE_RECALC_DAYS, 3);
+    let p_patrol_addr = unsafe {
+        resolve_ndef_addr(pie, "MAX_PATROL_TO_STRIKE_FORCE_RATIO", NDefKind::F32, OFF_NDEF_MAX_PATROL_STRIKE_R)
+    };
+    if p_patrol_addr != 0 {
+        let p_patrol = p_patrol_addr as *mut f32;
+        if unsafe { *p_patrol } > 2.0f32 {
+            unsafe { *p_patrol = 2.0f32 };
+            changed += 1;
+        }
     }
 
-    eprintln!(
+    log_line(&format!(
         "[hoi4-rust-accel] AI Smart Naval active: {}/15 invasion & strike-force defines tuned",
         changed
-    );
+    ));
+}
+
+// ============================================================================
+// v1.5 Module 20: Smart Air Concentration & Modern Air Upgrades (12 NDefines::NAI)
+// Concentrates fighters + CAS over active ground battles, escorts friendly CAS,
+// speeds air priority reallocation (4d->2d), and lowers BBA air designer XP gates.
+// ============================================================================
+unsafe fn apply_ai_smart_air_once(pie: usize) {
+    if AI_SMART_AIR_APPLIED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut changed = 0usize;
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
+    };
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
+    };
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
+    };
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
+    };
+
+    changed += lower_i32("DAYS_BETWEEN_AIR_PRIORITIES_UPDATE", OFF_NDEF_AIR_PRIO_UPD_DAYS, 2);              // 4d -> 2d
+    changed += raise_fp64("AIR_SUPERIORITY_FACTOR", OFF_NDEF_AIR_SUP_FACTOR, 400_000);                      // 2.5 -> 4.0
+    changed += raise_fp64("AIR_SUPERIORITY_FOR_FRIENDLY_CAS_RATIO", OFF_NDEF_AIR_SUP_CAS_RATIO, 115_000);   // 0.75 -> 1.15
+    changed += lower_fp64("AI_FRACTION_OF_FIGHTERS_RESERVED_FOR_INTERCEPTION", OFF_NDEF_AIR_INTERCEPT_FRAC, 15_000); // 0.25 -> 0.15
+    changed += raise_fp64("LAND_COMBAT_AIR_SUPERIORITY_IMPORTANCE", OFF_NDEF_LAND_AIR_SUP_IMP, 120_000);    // 0.40 -> 1.20
+    changed += raise_fp64("LAND_COMBAT_CAS_PER_COMBAT", OFF_NDEF_LAND_CAS_PER_CMB, 10_000_000);             // 60 -> 100
+    changed += raise_fp64("LAND_COMBAT_CAS_PER_ENEMY_ARMY", OFF_NDEF_LAND_CAS_PER_ARMY, 4_500_000);         // 30 -> 45
+    changed += raise_i32("LAND_COMBAT_CAS_PLANES_PER_ENEMY_ARMY_LIMIT", OFF_NDEF_LAND_CAS_ARMY_LIM, 400);   // 200 -> 400
+    changed += raise_fp64("DESIRE_USE_XP_TO_UPGRADE_AIR_EQUIPMENT", OFF_NDEF_XP_UPG_AIR_EQ, 200_000);       // 1.0 -> 2.0
+    changed += lower_i32("DEFAULT_MODULE_VARIANT_CREATION_XP_CUTOFF_AIR", OFF_NDEF_VAR_XP_MOD_AIR, 15);     // 25 -> 15
+    changed += lower_i32("DEFAULT_LEGACY_VARIANT_CREATION_XP_CUTOFF_AIR", OFF_NDEF_VAR_XP_LEG_AIR, 15);     // 25 -> 15
+    changed += lower_i32("VARIANT_CREATION_XP_RESERVE_AIR", OFF_NDEF_VAR_XP_RES_AIR, 25);                   // 50 -> 25
+
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Smart Air active: {}/12 air-concentration & plane-upgrade defines tuned",
+        changed
+    ));
+}
+
+// ============================================================================
+// v1.5 Module 21: Smart Economy, Logistics Buffers, Fuel Discipline & Anti-Ally-Flooding
+// Keeps healthy train/truck buffers for logistics, speeds repairs under bombing,
+// picks #1 best MIO deterministically, curbs late-game overdeployment & ally front spam.
+// ============================================================================
+unsafe fn apply_ai_smart_economy_once(pie: usize) {
+    if AI_SMART_ECONOMY_APPLIED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut changed = 0usize;
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
+    };
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
+    };
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
+    };
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
+    };
+
+    changed += raise_fp64("DEFAULT_SUPPLY_TRAIN_NEED_FACTOR", OFF_NDEF_SUPPLY_TRAIN_FAC, 145_000);          // 1.20 -> 1.45
+    changed += raise_fp64("DEFAULT_SUPPLY_TRUCK_BUFFER_RATIO", OFF_NDEF_SUPPLY_TRUCK_BUF, 200_000);         // 1.50 -> 2.00
+    changed += raise_fp64("CONSTRUCTION_PRIO_FACTOR_REPAIRING", OFF_NDEF_CONSTR_PRIO_REPAIR, 55_000);       // 0.30 -> 0.55
+    changed += raise_i32("DAYS_FUEL_REMAINING_TO_ENTER_FUEL_SAVING_MODE", OFF_NDEF_FUEL_SAVE_DAYS, 45);     // 30d -> 45d
+    changed += lower_fp64("FUEL_RATIO_TO_EXIST_FUEL_SAVING_MODE", OFF_NDEF_FUEL_EXIT_RATIO, 50_000);        // 0.60 -> 0.50 (> 0.40 entry)
+    changed += lower_fp64("STOP_TRAINING_ACTIVE_COMBAT_RATIO", OFF_NDEF_STOP_TRAIN_COMBAT, 5_000);          // 0.10 -> 0.05
+    changed += lower_i32("INDUSTRIAL_ORG_PRODUCTION_ASSIGN_RANDOMNESS", OFF_NDEF_MIO_ASSIGN_RAND, 1);       // 3 -> 1 (#1 best MIO)
+    changed += raise_i32("MAX_MODULAR_EQUIPMENT_EQUIPMENT_UPGRADE_COUNT_PER_PASS", OFF_NDEF_MOD_EQ_UPG_PASS, 8); // 4 -> 8
+    changed += raise_fp64("MAX_SUPPLY_DIVISOR", OFF_NDEF_MAX_SUPPLY_DIV, 200_000);                          // 1.75 -> 2.00 (less late-game div spam)
+    changed += raise_fp64("FRONT_EVAL_PERCENT_TO_ASSIST_ALLY_FRONT", OFF_NDEF_ALLY_ASSIST_PCT, 75_000);     // 0.50 -> 0.75 (stop minor ally supply flooding)
+
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Smart Economy active: {}/10 logistics/fuel/MIO/ally-flood defines tuned (auto_resolved={}, fallback={})",
+        changed,
+        NDEF_AUTO_RESOLVED.load(Ordering::Relaxed),
+        NDEF_FALLBACK_USED.load(Ordering::Relaxed),
+    ));
 }
 
 // ============================================================================
@@ -2814,48 +3289,30 @@ unsafe fn apply_ai_smart_armor_once(pie: usize) {
     }
 
     let mut changed = 0usize;
-    let raise_fp64 = |off: usize, target: i64| -> usize {
-        let p = (pie + off) as *mut i64;
-        if unsafe { *p } > 0 && unsafe { *p } < target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
     };
-    let raise_i32 = |off: usize, target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } > 0 && unsafe { *p } < target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
     };
-    let lower_i32 = |off: usize, target: i32| -> usize {
-        let p = (pie + off) as *mut i32;
-        if unsafe { *p } > target {
-            unsafe { *p = target };
-            1
-        } else {
-            0
-        }
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
     };
 
-    changed += raise_i32(OFF_NDEF_UPG_DEFICIT_DAYS, 210);        // 60 -> 210 (allow upgrading divisions to med/heavy/modern tanks!)
-    changed += raise_fp64(OFF_NDEF_UPG_PCT_FORCES, 35_000);      // 0.20 -> 0.35
-    changed += lower_i32(OFF_NDEF_UPG_DIV_RELUCT, 4);            // 7 -> 4
-    changed += lower_i32(OFF_NDEF_VAR_XP_MOD_LAND, 20);          // 35 -> 20 (NSB tank designer XP threshold)
-    changed += lower_i32(OFF_NDEF_VAR_XP_LEG_LAND, 20);          // 35 -> 20
-    changed += lower_i32(OFF_NDEF_VAR_XP_RES_LAND, 30);          // 50 -> 30
-    changed += raise_fp64(OFF_NDEF_XP_UPG_LAND_EQ, 200_000);     // 1.00 -> 2.00
-    changed += raise_fp64(OFF_NDEF_XP_UPD_LAND_TMPL, 250_000);   // 2.00 -> 2.50
-    changed += raise_fp64(OFF_NDEF_ASSIGN_TANKS_WAR, 1_000_000); // 6.00 -> 10.00
+    changed += raise_i32("UPGRADES_DEFICIT_LIMIT_DAYS", OFF_NDEF_UPG_DEFICIT_DAYS, 210);
+    changed += raise_fp64("UPGRADE_PERCENTAGE_OF_FORCES", OFF_NDEF_UPG_PCT_FORCES, 35_000);
+    changed += lower_i32("UPGRADE_DIVISION_RELUCTANCE", OFF_NDEF_UPG_DIV_RELUCT, 4);
+    changed += lower_i32("DEFAULT_MODULE_VARIANT_CREATION_XP_CUTOFF_LAND", OFF_NDEF_VAR_XP_MOD_LAND, 20);
+    changed += lower_i32("DEFAULT_LEGACY_VARIANT_CREATION_XP_CUTOFF_LAND", OFF_NDEF_VAR_XP_LEG_LAND, 20);
+    changed += lower_i32("VARIANT_CREATION_XP_RESERVE_LAND", OFF_NDEF_VAR_XP_RES_LAND, 30);
+    changed += raise_fp64("DESIRE_USE_XP_TO_UPGRADE_LAND_EQUIPMENT", OFF_NDEF_XP_UPG_LAND_EQ, 200_000);
+    changed += raise_fp64("DESIRE_USE_XP_TO_UPDATE_LAND_TEMPLATE", OFF_NDEF_XP_UPD_LAND_TMPL, 250_000);
+    changed += raise_fp64("ASSIGN_TANKS_TO_WAR_FRONT", OFF_NDEF_ASSIGN_TANKS_WAR, 1_000_000);
 
-    eprintln!(
+    log_line(&format!(
         "[hoi4-rust-accel] AI Smart Armor active: {}/9 tank/upgrade defines tuned | tokens(armor={}, mech={}, inf={})",
         changed, t_arm, t_mech, t_inf
-    );
+    ));
 }
 
 unsafe extern "C" fn hook_get_strategy_value(
@@ -3123,21 +3580,13 @@ unsafe fn apply_ai_smart_peace_once(pie: usize) {
     }
     let mut changed = 0usize;
     unsafe {
-        let fold_ptr = (pie + OFF_NDEF_PEACE_FOLD_TURNS) as *mut i32;
-        if *fold_ptr > 1 {
-            *fold_ptr = 1;
-            changed += 1;
-        }
-        let dist_ptr = (pie + OFF_NDEF_PEACE_TIE_DIST) as *mut i64;
-        if *dist_ptr > 0 && *dist_ptr < 400_000 {
-            *dist_ptr = 400_000; // 1.0 -> 4.0 distance tie-breaker
-            changed += 1;
-        }
+        changed += ndef_lower_i32(pie, "PEACE_BID_FOLD_TURNS_AGAINST_OTHER_AI", OFF_NDEF_PEACE_FOLD_TURNS, 1);
+        changed += ndef_raise_fp64(pie, "PEACE_BID_CONTEST_TIE_BREAKER_INFLUENCE_DISTANCE", OFF_NDEF_PEACE_TIE_DIST, 400_000, true);
     }
-    eprintln!(
+    log_line(&format!(
         "[hoi4-rust-accel] AI Smart Peace active: contiguous border scoring (3x..5x / -95% inland enclaves) + {}/2 peace defines tuned",
         changed
-    );
+    ));
 }
 
 // ============================================================================
@@ -4134,7 +4583,7 @@ fn emit_report(measured_hours: u64) {
     zones.sort_by(|a, b| b.2.cmp(&a.2));
 
     let mut out = String::new();
-    out.push_str("\n================ HOI4 RUST ACCEL v1.4.1 REPORT ================\n");
+    out.push_str("\n================ HOI4 RUST ACCEL v1.5.0 REPORT ================\n");
     out.push_str(&format!(
         "Measured Hours : {} ({:.2} game days)\n",
         measured_hours,
@@ -4153,7 +4602,7 @@ fn emit_report(measured_hours: u64) {
     let tf_fps = if tf_ns > 0 { 1_000_000_000 / tf_ns } else { 0 };
     let sf_fps = SMOOTH_FPS.load(Ordering::Relaxed);
     out.push_str(&format!(
-        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
+        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_air={} ai_smart_economy={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
         tf_fps,
         sf_fps,
         FAST_ALLOC_ENABLED.load(Ordering::Relaxed),
@@ -4165,6 +4614,8 @@ fn emit_report(measured_hours: u64) {
         AI_SMART_AIRBASE_ENABLED.load(Ordering::Relaxed),
         AI_TACTICAL_PRUDENCE_ENABLED.load(Ordering::Relaxed),
         AI_SMART_NAVAL_ENABLED.load(Ordering::Relaxed),
+        AI_SMART_AIR_ENABLED.load(Ordering::Relaxed),
+        AI_SMART_ECONOMY_ENABLED.load(Ordering::Relaxed),
         AI_SMART_ARMOR_ENABLED.load(Ordering::Relaxed),
         AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed),
         AI_THROTTLE_MINORS_ENABLED.load(Ordering::Relaxed),
@@ -4277,8 +4728,9 @@ fn emit_report(measured_hours: u64) {
     }
     if AI_CAPTURE_EMPTY_ENABLED.load(Ordering::Relaxed) {
         out.push_str(&format!(
-            "CaptureEmpty   : {} empty enemy provinces captured via native CMoveCommand (pocket-safe)\n",
-            AI_EMPTY_TILES_CAPTURED.load(Ordering::Relaxed)
+            "CaptureEmpty   : {} empty enemy provinces captured ({} Hub/Port/VP priority) via native CMoveCommand\n",
+            AI_EMPTY_TILES_CAPTURED.load(Ordering::Relaxed),
+            AI_EMPTY_VIP_CAPTURES.load(Ordering::Relaxed)
         ));
     }
     if AI_SMART_AIRBASE_ENABLED.load(Ordering::Relaxed) {
@@ -4300,6 +4752,24 @@ fn emit_report(measured_hours: u64) {
             AI_SMART_NAVAL_APPLIED.load(Ordering::Relaxed)
         ));
     }
+    if AI_SMART_AIR_ENABLED.load(Ordering::Relaxed) {
+        out.push_str(&format!(
+            "SmartAir       : Fighter/CAS combat concentration & BBA plane upgrades active (applied={})\n",
+            AI_SMART_AIR_APPLIED.load(Ordering::Relaxed)
+        ));
+    }
+    if AI_SMART_ECONOMY_ENABLED.load(Ordering::Relaxed) {
+        out.push_str(&format!(
+            "SmartEconomy   : Train/truck buffers, repairs, fuel, best-MIO & anti-ally-flood active (applied={})\n",
+            AI_SMART_ECONOMY_APPLIED.load(Ordering::Relaxed)
+        ));
+    }
+    out.push_str(&format!(
+        "NDefResolver   : {} defines scanned in .text | {} auto-resolved by name+type | {} fallback\n",
+        NDEF_SCANNED_TOTAL.load(Ordering::Relaxed),
+        NDEF_AUTO_RESOLVED.load(Ordering::Relaxed),
+        NDEF_FALLBACK_USED.load(Ordering::Relaxed)
+    ));
     if AI_SMART_ARMOR_ENABLED.load(Ordering::Relaxed) {
         out.push_str(&format!(
             "SmartArmor     : {} industrial-scaled armor/mech strategy queries adjusted (defines_applied={})\n",
@@ -4421,17 +4891,7 @@ fn emit_report(measured_hours: u64) {
     }
     out.push_str("=============================================================\n");
 
-    if let Ok(log_path) = std::env::var("HOI4_ACCEL_LOG") {
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-        {
-            let _ = f.write_all(out.as_bytes());
-        }
-    }
-    eprint!("{}", out);
+    log_block(&out);
 }
 
 // ============================================================================
@@ -4529,8 +4989,34 @@ unsafe extern "C" fn find_main_base_cb(
     if !info.dlpi_name.is_null() {
         let first = unsafe { *info.dlpi_name };
         if first == 0 {
+            let base = info.dlpi_addr;
             let out = unsafe { &mut *(data as *mut usize) };
-            *out = info.dlpi_addr;
+            *out = base;
+            if !info.dlpi_phdr.is_null() {
+                let n = info.dlpi_phnum as usize;
+                for i in 0..n {
+                    let ph = unsafe { &*info.dlpi_phdr.add(i) };
+                    if ph.p_type != 1 {
+                        // PT_LOAD = 1
+                        continue;
+                    }
+                    let start = base.wrapping_add(ph.p_vaddr as usize);
+                    let end = start.wrapping_add(ph.p_memsz as usize);
+                    let pf_x = (ph.p_flags & 1) != 0;
+                    let pf_w = (ph.p_flags & 2) != 0;
+                    if pf_x && !pf_w {
+                        MOD_TEXT_START.store(start, Ordering::Release);
+                        MOD_TEXT_END.store(end, Ordering::Release);
+                    } else if !pf_x && !pf_w && ph.p_vaddr > 0 {
+                        // Main .rodata PT_LOAD (vaddr > 0 skips ELF header segment)
+                        MOD_RO_START.store(start, Ordering::Release);
+                        MOD_RO_END.store(end, Ordering::Release);
+                    } else if pf_w {
+                        MOD_DATA_START.store(start, Ordering::Release);
+                        MOD_DATA_END.store(end, Ordering::Release);
+                    }
+                }
+            }
             return 1;
         }
     }
@@ -4612,8 +5098,43 @@ unsafe extern "C" fn hoi4_accel_init() {
     }
 
     ACTIVE_FOR_HOI4.store(true, Ordering::Release);
+    SESSION_START_NS.store(now_ns(), Ordering::Relaxed);
     MAIN_TID.store(current_tid(), Ordering::Relaxed);
     MAIN_PTHREAD.store(unsafe { pthread_self() }, Ordering::Relaxed);
+
+    // Resolve automatic live log path ($HOI4_ACCEL_LOG or `hoi4_accel.log` next to .so)
+    let resolved_log = if let Ok(p) = std::env::var("HOI4_ACCEL_LOG") {
+        if !p.trim().is_empty() {
+            Some(std::path::PathBuf::from(p.trim()))
+        } else {
+            None
+        }
+    } else {
+        let mut info = DlInfo {
+            dli_fname: std::ptr::null(),
+            dli_fbase: std::ptr::null_mut(),
+            dli_sname: std::ptr::null(),
+            dli_saddr: std::ptr::null_mut(),
+        };
+        if unsafe { dladdr(hoi4_accel_init as *const c_void, &mut info) } != 0
+            && !info.dli_fname.is_null()
+        {
+            let so_str = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+            std::path::Path::new(so_str.as_ref())
+                .parent()
+                .map(|d| d.join("hoi4_accel.log"))
+        } else {
+            None
+        }
+    };
+    if let Some(lp) = resolved_log {
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&lp);
+        let _ = LOG_FILE_PATH.set(lp);
+    }
 
     let base = find_pie_base();
     PIE_BASE.store(base, Ordering::Release);
@@ -4664,12 +5185,14 @@ unsafe extern "C" fn hoi4_accel_init() {
             }
         });
 
-    eprintln!(
-        "[hoi4-rust-accel v1.4.1] Attached to hoi4 (pid={}, pie_base={:#x}, preset={})",
+    log_line(&format!(
+        "[hoi4-rust-accel v1.5.0] Attached to hoi4 (pid={}, pie_base={:#x}, preset={}, text={:#x}..{:#x})",
         std::process::id(),
         base,
-        preset
-    );
+        preset,
+        MOD_TEXT_START.load(Ordering::Relaxed),
+        MOD_TEXT_END.load(Ordering::Relaxed),
+    ));
 
     // (target_fps_burst, smooth_midtick_fps, core_opts_enabled)
     let (def_fps, def_smooth, def_core): (u64, u64, bool) = match preset.as_str() {
@@ -4710,6 +5233,16 @@ unsafe extern "C" fn hoi4_accel_init() {
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_NAVAL", "ai_smart_naval", def_core);
     if want_ai_smart_naval {
         AI_SMART_NAVAL_ENABLED.store(true, Ordering::Release);
+    }
+    let want_ai_smart_air =
+        !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_AIR", "ai_smart_air", def_core);
+    if want_ai_smart_air {
+        AI_SMART_AIR_ENABLED.store(true, Ordering::Release);
+    }
+    let want_ai_smart_economy =
+        !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_ECONOMY", "ai_smart_economy", def_core);
+    if want_ai_smart_economy {
+        AI_SMART_ECONOMY_ENABLED.store(true, Ordering::Release);
     }
     let mut want_ai_smart_airbase =
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_AIRBASE", "ai_smart_airbase", def_core);
@@ -4823,6 +5356,8 @@ unsafe extern "C" fn hoi4_accel_init() {
         || want_ai_smart_airbase
         || want_ai_tactical_prudence
         || want_ai_smart_naval
+        || want_ai_smart_air
+        || want_ai_smart_economy
         || want_ai_smart_armor
         || want_ai_smart_peace;
     if need_session_hook {
@@ -5268,7 +5803,44 @@ unsafe extern "C" fn hoi4_accel_fini() {
         if h > 0 && !BENCH_FINISHED.swap(true, Ordering::AcqRel) {
             BENCH_RECORDING.store(false, Ordering::Release);
             emit_report(h);
+            return;
         }
+    }
+    if !BENCH_FINISHED.swap(true, Ordering::AcqRel) {
+        let wall_s = (now_ns().saturating_sub(SESSION_START_NS.load(Ordering::Relaxed)).max(1)) as f64 / 1e9;
+        let frames = FRAMES_RENDERED.load(Ordering::Relaxed);
+        let act_f = ACTIVE_SIM_FRAMES.load(Ordering::Relaxed);
+        let act_s = ACTIVE_SIM_NS.load(Ordering::Relaxed) as f64 / 1e9;
+        let days = LAST_HB_DAYS_TOTAL.load(Ordering::Relaxed);
+        let summary = format!(
+            "\n================ HOI4 RUST ACCEL v1.5.0 SESSION SUMMARY ================\n\
+             Wall Time      : {:.1} s | Frames: {} | Unpaused FPS: {:.1}\n\
+             NDefResolver   : {} scanned | {} auto-resolved | {} fallback\n\
+             CaptureEmpty   : {} captured ({} Hub/Port/VP priority)\n\
+             SmartSupply    : {} wartime land supply_node hubs queued\n\
+             SmartAirbase   : {} air_base queue boosts | SmartArmor: {} strategy boosts | SmartPeace: {} adjusts\n\
+             MinorAIThrot   : {} skipped / {} executed | QuietLog: {} spam suppressed | FastSave: {} fsyncs skipped\n\
+             Tracked 30d    : {} full game days logged (set profile=1 in hoi4_accel.ini for full zone+SIGPROF breakdown)\n\
+             ========================================================================\n",
+            wall_s,
+            frames,
+            if act_s > 0.1 { act_f as f64 / act_s } else { 0.0 },
+            NDEF_SCANNED_TOTAL.load(Ordering::Relaxed),
+            NDEF_AUTO_RESOLVED.load(Ordering::Relaxed),
+            NDEF_FALLBACK_USED.load(Ordering::Relaxed),
+            AI_EMPTY_TILES_CAPTURED.load(Ordering::Relaxed),
+            AI_EMPTY_VIP_CAPTURES.load(Ordering::Relaxed),
+            AI_SUPPLY_HUBS_QUEUED.load(Ordering::Relaxed),
+            AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
+            AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
+            PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
+            MINOR_AI_SKIPPED.load(Ordering::Relaxed),
+            MINOR_AI_EXECUTED.load(Ordering::Relaxed),
+            LOG_SUPPRESSED.load(Ordering::Relaxed),
+            FSYNC_SKIPPED.load(Ordering::Relaxed),
+            days,
+        );
+        log_block(&summary);
     }
 }
 
