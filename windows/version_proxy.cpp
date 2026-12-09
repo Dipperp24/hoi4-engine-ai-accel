@@ -1,5 +1,5 @@
 // ============================================================================
-// hoi4-accel v1.6.0-win64: Non-Destructive Windows x86_64 Engine & AI Accelerator
+// hoi4-accel v1.7.0-win64: Non-Destructive Windows x86_64 Engine & AI Accelerator
 // Target: Hearts of Iron IV v1.20.x (Operation Postern, PE32+ x86-64)
 //
 // Drop `version.dll` (and optional `hoi4_accel.ini`) next to `hoi4.exe`.
@@ -373,6 +373,18 @@ static constexpr int32_t   PEACE_ACT_PUPPET           = 0x30d1;
 static constexpr uintptr_t RVA_NDEF_PEACE_FOLD_TURNS  = 0x33e652c; // i32  (2 -> 1)
 static constexpr uintptr_t RVA_NDEF_PEACE_TIE_DIST    = 0x33e6698; // fp64 (100,000 -> 400,000)
 
+// v1.7: Year-, Tech- & Industry-Scaled AI Division Templates (PickTargetEntry + CSubUnitDatabase)
+static constexpr uintptr_t RVA_PICK_TARGET_ENTRY      = 0x1149c60; // CAITemplateDesigner::PickTargetEntry
+static constexpr uintptr_t RVA_CAITPL_CTOR            = 0x15329c0; // CAITemplateEntry::CAITemplateEntry
+static constexpr size_t    CAITPL_SIZE_WIN            = 0x280;
+static constexpr uintptr_t RVA_SUBUNIT_DB_PTR         = 0x33e3958; // g_pSubUnitDatabase
+static constexpr uintptr_t RVA_SUBUNIT_DB_GET         = 0x0b18cc0; // CSubUnitDatabase::GetSubUnit(int32)
+static constexpr uintptr_t RVA_SUBUNIT_IS_VALID_SLOT  = 0x10a61e0; // CSubUnit::IsValidForSlot(int32)
+static constexpr uintptr_t RVA_SUBUNIT_IS_UNLOCKED    = 0x10a6110; // CSubUnit::IsUnlockedForCountry(const CCountryTag*)
+static constexpr size_t    OFF_SUBUNIT_IS_ACTIVE_WIN  = 0x10;      // u8 is_active
+static constexpr uintptr_t RVA_NDEF_UPDATE_ROLES_HRS  = 0x33e5f58; // i32  (48 -> 24)
+static constexpr uintptr_t RVA_NDEF_XP_ARMY_SPIRIT    = 0x33e7538; // fp64 (35,000 -> 20,000)
+
 // v1.0: Dormant Peaceful Minor AI Hourly Throttling (CCountryAI vtable & CCountry offsets)
 static constexpr uintptr_t RVA_COUNTRY_AI_VT          = 0x27b8c20;
 static constexpr uintptr_t OFF_COUNTRY_AI_PASS1_SLOT  = 0x10;
@@ -495,6 +507,17 @@ static constexpr uint8_t SIG_DEFLATE_INIT2[21] = {
     0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x84,
     0x24, 0x80, 0x00, 0x00, 0x00
 };
+static constexpr uint8_t SIG_PICK_TARGET_ENTRY[18] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c,
+    0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
+    0xec, 0x30
+};
+static constexpr uint8_t SIG_CAITPL_CTOR[8] = {
+    0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x4c
+};
+static constexpr uint8_t SIG_SUBUNIT_IS_UNLOCKED[8] = {
+    0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c
+};
 
 // ============================================================================
 // 3. Timing, State & Profiler Tables
@@ -551,6 +574,9 @@ static std::atomic<bool> g_ai_division_cap_enabled{false};
 static std::atomic<bool> g_ai_division_cap_applied{false};
 static std::atomic<bool> g_ai_anti_waterworld_enabled{false};
 static std::atomic<bool> g_ai_anti_waterworld_applied{false};
+static std::atomic<bool> g_ai_smart_templates_enabled{false};
+static std::atomic<bool> g_ai_smart_templates_applied{false};
+static std::atomic<bool> g_smart_templates_ready{false};
 static std::atomic<bool> g_ai_smart_armor_enabled{false};
 static std::atomic<bool> g_ai_smart_armor_defines_applied{false};
 static std::atomic<bool> g_ai_smart_peace_enabled{false};
@@ -576,6 +602,7 @@ static std::atomic<uint64_t> g_ai_empty_vip_captures{0};
 static std::atomic<uint64_t> g_airbase_prio_boosts{0};
 static std::atomic<uint64_t> g_ai_armor_strategy_boosts{0};
 static std::atomic<uint64_t> g_ai_div_cap_clamps{0};
+static std::atomic<uint64_t> g_ai_smart_templates_served{0};
 static std::atomic<uint64_t> g_peace_bordergore_adjusts{0};
 static std::atomic<uint64_t> g_minor_ai_skipped{0};
 static std::atomic<uint64_t> g_minor_ai_executed{0};
@@ -621,6 +648,7 @@ static std::atomic<uintptr_t> g_orig_get_bldg_queue_prio{0};
 static std::atomic<uintptr_t> g_orig_get_strategy_value{0};
 static std::atomic<uintptr_t> g_orig_peace_calc_state_score{0};
 static std::atomic<uintptr_t> g_orig_calc_wanted_units{0};
+static std::atomic<uintptr_t> g_orig_pick_target_entry{0};
 static std::atomic<uintptr_t> g_orig_deflate_init2{0};
 static std::atomic<uintptr_t> g_orig_country_ai_pass1{0};
 static std::atomic<uintptr_t> g_orig_country_ai_pass2{0};
@@ -631,6 +659,57 @@ static std::atomic<uint32_t>  g_supply_hub_last_hr[512];
 static std::atomic<int32_t>   g_tok_armor{-1};
 static std::atomic<int32_t>   g_tok_mechanized{-1};
 static std::atomic<int32_t>   g_tok_infantry{-1};
+// v1.7 Smart Templates immutable pool (19 tiers x 3 vectors x 8 pairs)
+static constexpr size_t STPL_INF_MINOR  = 0;
+static constexpr size_t STPL_INF_36     = 1;
+static constexpr size_t STPL_INF_39     = 2;
+static constexpr size_t STPL_INF_41     = 3;
+static constexpr size_t STPL_INF_43     = 4;
+static constexpr size_t STPL_ARM_LIGHT  = 5;
+static constexpr size_t STPL_ARM_MED39  = 6;
+static constexpr size_t STPL_ARM_MED41  = 7;
+static constexpr size_t STPL_ARM_MECH42 = 8;
+static constexpr size_t STPL_ARM_MOD45  = 9;
+static constexpr size_t STPL_MOT_BASIC  = 10;
+static constexpr size_t STPL_MOT_39     = 11;
+static constexpr size_t STPL_MECH_BASIC = 12;
+static constexpr size_t STPL_MECH_42    = 13;
+static constexpr size_t STPL_MTN_18     = 14;
+static constexpr size_t STPL_MTN_25     = 15;
+static constexpr size_t STPL_MAR_18     = 16;
+static constexpr size_t STPL_MAR_30     = 17;
+static constexpr size_t STPL_GAR_12     = 18;
+static constexpr size_t STPL_COUNT      = 19;
+static std::atomic<uintptr_t> g_stpl_ptrs[STPL_COUNT];
+static int32_t g_stpl_pairs[STPL_COUNT][3][8][2] = {};
+static std::atomic<int32_t>   g_tok_stpl_role_inf{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_arm{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mot{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mobile{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mech{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mech_assault{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mtn{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_mar{-1};
+static std::atomic<int32_t>   g_tok_stpl_role_gar{-1};
+static std::atomic<int32_t>   g_tok_sub_inf{-1};
+static std::atomic<int32_t>   g_tok_sub_light_arm{-1};
+static std::atomic<int32_t>   g_tok_sub_med_arm{-1};
+static std::atomic<int32_t>   g_tok_sub_heavy_arm{-1};
+static std::atomic<int32_t>   g_tok_sub_mod_arm{-1};
+static std::atomic<int32_t>   g_tok_sub_mot{-1};
+static std::atomic<int32_t>   g_tok_sub_mech{-1};
+static std::atomic<int32_t>   g_tok_sub_mtn{-1};
+static std::atomic<int32_t>   g_tok_sub_mar{-1};
+static std::atomic<uintptr_t> g_sub_ptr_art_brig{0};
+static std::atomic<uintptr_t> g_sub_ptr_at_brig{0};
+static std::atomic<uintptr_t> g_sub_ptr_light_arm{0};
+static std::atomic<uintptr_t> g_sub_ptr_med_arm{0};
+static std::atomic<uintptr_t> g_sub_ptr_mod_arm{0};
+static std::atomic<uintptr_t> g_sub_ptr_mot{0};
+static std::atomic<uintptr_t> g_sub_ptr_mech{0};
+static std::atomic<uintptr_t> g_sub_ptr_mot_art{0};
+static std::atomic<uintptr_t> g_sub_ptr_mtn{0};
+static std::atomic<uintptr_t> g_sub_ptr_mar{0};
 static std::atomic<uint32_t>  g_in_civil_war_depth{0};
 static std::atomic<uintptr_t> g_deferred_cw_idler{0};
 static std::atomic<uint64_t>  g_minor_skip_bitmap[8];
@@ -1017,7 +1096,7 @@ static void maybe_log_live_heartbeat(const uint8_t* gs, uint64_t now) {
     char msg[512];
     std::snprintf(
         msg, sizeof(msg),
-        "[hoi4-accel] Live 30d (Y%u D%03u): %.1f ms/day (%.1f FPS) | empty_cap=%llu (vip=%llu) | supply_hubs=%llu | airbase=%llu | armor=%llu | div_cap=%llu | peace=%llu | minor_skip=%.0f%%\r\n",
+        "[hoi4-accel] Live 30d (Y%u D%03u): %.1f ms/day (%.1f FPS) | empty_cap=%llu (vip=%llu) | supply_hubs=%llu | airbase=%llu | armor=%llu | div_cap=%llu | tpl=%llu | peace=%llu | minor_skip=%.0f%%\r\n",
         year, doy, ms_day, fps,
         static_cast<unsigned long long>(g_ai_empty_tiles_captured.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_empty_vip_captures.load(std::memory_order_relaxed)),
@@ -1025,6 +1104,7 @@ static void maybe_log_live_heartbeat(const uint8_t* gs, uint64_t now) {
         static_cast<unsigned long long>(g_airbase_prio_boosts.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_armor_strategy_boosts.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_div_cap_clamps.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_ai_smart_templates_served.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_peace_bordergore_adjusts.load(std::memory_order_relaxed)),
         skip_pct
     );
@@ -1040,6 +1120,7 @@ static void apply_ai_smart_air_once();
 static void apply_ai_smart_economy_once();
 static void apply_ai_division_cap_once();
 static void apply_ai_anti_waterworld_once();
+static void apply_ai_smart_templates_once();
 static void apply_ai_smart_armor_once();
 static void apply_ai_smart_peace_once();
 
@@ -1177,6 +1258,10 @@ extern "C" void hook_update_one_frame(uint8_t* idler, uint8_t allow_sim) {
             if (g_ai_anti_waterworld_enabled.load(std::memory_order_relaxed) &&
                 !g_ai_anti_waterworld_applied.load(std::memory_order_relaxed)) {
                 apply_ai_anti_waterworld_once();
+            }
+            if (g_ai_smart_templates_enabled.load(std::memory_order_relaxed) &&
+                !g_ai_smart_templates_applied.load(std::memory_order_relaxed)) {
+                apply_ai_smart_templates_once();
             }
             if (g_ai_smart_peace_enabled.load(std::memory_order_relaxed) &&
                 !g_ai_smart_peace_defines_applied.load(std::memory_order_relaxed)) {
@@ -3209,7 +3294,7 @@ static void apply_ai_division_cap_once() {
     changed += ndef_lower_fp64("WANTED_UNITS_WEIGHT_MANPOWER",    RVA_NDEF_WANTED_W_MANPOWER,  20000LL);
     changed += ndef_lower_i32("WANTED_UNITS_MAX_WANTED_CAP",      RVA_NDEF_WANTED_MAX_CAP,     320);
     changed += ndef_lower_i32("REMOVE_OBSOLETE_TEMPLATE_DAYS",    RVA_NDEF_RM_OBSOLETE_TMPL_D, 60);
-    changed += ndef_lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", RVA_NDEF_CHECK_BEST_TMPL_D,  5);
+    changed += ndef_lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", RVA_NDEF_CHECK_BEST_TMPL_D,  2);
 
     char msg[256];
     std::snprintf(
@@ -3537,6 +3622,476 @@ static int32_t resolve_token_win(const char* name) {
     return tok;
 }
 
+// --- v1.7 Year-, Tech- & Industry-Scaled AI Division Templates (Zero Cheats, Mod-Safe) ---
+struct WinCString {
+    char     sso[16]; // +0x00 inline ASCII <= 15 chars + NUL
+    uint64_t len;     // +0x10
+    uint64_t cap;     // +0x18 = 15 (SSO!)
+    uint32_t hash;    // +0x20 = 0
+    uint32_t pad;     // +0x24 = 0
+};
+
+using PickTargetEntryWinFn = uint8_t* (*)(
+    uint8_t* designer,
+    const uint8_t* role_entry,
+    const uint8_t* country_templates,
+    const uint8_t* flags
+);
+using CaiTplCtorWinFn       = uint8_t* (*)(uint8_t* self, const WinCString* name, int32_t idx);
+using SubUnitDbGetWinFn     = const uint8_t* (*)(const uint8_t* db, int32_t tok);
+using SubUnitValidSlotWinFn = uint8_t (*)(const uint8_t* sub, int32_t slot);
+using SubUnitUnlockedWinFn  = uint8_t (*)(const uint8_t* sub, const uint32_t* tag);
+
+struct StplRegSpec {
+    const char* name;
+    int32_t count;
+};
+
+static bool lookup_valid_subunit_win(
+    const uint8_t* db,
+    const char* name,
+    int32_t slot_kind,
+    int32_t* out_tok,
+    const uint8_t** out_sub
+) {
+    *out_tok = -1;
+    *out_sub = nullptr;
+    if (!db || !name || g_exe_base == 0) return false;
+    int32_t tok = resolve_token_win(name);
+    if (tok <= 0) return false;
+    auto db_get = reinterpret_cast<SubUnitDbGetWinFn>(g_exe_base + RVA_SUBUNIT_DB_GET);
+    auto valid_slot = reinterpret_cast<SubUnitValidSlotWinFn>(g_exe_base + RVA_SUBUNIT_IS_VALID_SLOT);
+    const uint8_t* sub = db_get(db, tok);
+    if (!sub || sub[OFF_SUBUNIT_IS_ACTIVE_WIN] == 0) return false;
+    if (valid_slot(sub, slot_kind) == 0) return false;
+    *out_tok = tok;
+    *out_sub = sub;
+    return true;
+}
+
+static bool build_synth_template_win(
+    const uint8_t* db,
+    size_t slot_idx,
+    const char* name,
+    int32_t reinforce_prio,
+    const StplRegSpec* regs,
+    size_t n_regs,
+    const char* const* sups,
+    size_t n_sups,
+    const char* const* reg_sups,
+    size_t n_reg_sups
+) {
+    int32_t r_pairs[8][2] = {};
+    size_t r_cnt = 0;
+    for (size_t i = 0; i < n_regs && r_cnt < 8; ++i) {
+        int32_t tok = -1;
+        const uint8_t* sub = nullptr;
+        if (!lookup_valid_subunit_win(db, regs[i].name, 0, &tok, &sub)) {
+            return false; // Required line battalion missing in this mod -> disable this tier cleanly
+        }
+        r_pairs[r_cnt][0] = tok;
+        r_pairs[r_cnt][1] = regs[i].count;
+        ++r_cnt;
+    }
+    if (r_cnt == 0) return false;
+
+    int32_t s_pairs[8][2] = {};
+    size_t s_cnt = 0;
+    for (size_t i = 0; i < n_sups && s_cnt < 5; ++i) {
+        int32_t tok = -1;
+        const uint8_t* sub = nullptr;
+        if (lookup_valid_subunit_win(db, sups[i], 1, &tok, &sub)) {
+            s_pairs[s_cnt][0] = tok;
+            s_pairs[s_cnt][1] = 1;
+            ++s_cnt;
+        }
+    }
+
+    int32_t rs_pairs[8][2] = {};
+    size_t rs_cnt = 0;
+    for (size_t i = 0; i < n_reg_sups && rs_cnt < 4; ++i) {
+        int32_t tok = -1;
+        const uint8_t* sub = nullptr;
+        if (lookup_valid_subunit_win(db, reg_sups[i], 2, &tok, &sub)) {
+            rs_pairs[rs_cnt][0] = tok;
+            rs_pairs[rs_cnt][1] = 1;
+            ++rs_cnt;
+        }
+    }
+
+    auto op_new = reinterpret_cast<OpNewWinFn>(g_exe_base + RVA_OP_NEW);
+    auto ctor   = reinterpret_cast<CaiTplCtorWinFn>(g_exe_base + RVA_CAITPL_CTOR);
+    uint8_t* mem = op_new(CAITPL_SIZE_WIN);
+    if (!mem) return false;
+    std::memset(mem, 0, CAITPL_SIZE_WIN);
+
+    WinCString cs{};
+    size_t nlen = std::strlen(name);
+    if (nlen > 15) nlen = 15;
+    std::memcpy(cs.sso, name, nlen);
+    cs.sso[nlen] = '\0';
+    cs.len = static_cast<uint64_t>(nlen);
+    cs.cap = 15ULL;
+    cs.hash = 0;
+    cs.pad = 0;
+    ctor(mem, &cs, static_cast<int32_t>(slot_idx));
+
+    std::memcpy(g_stpl_pairs[slot_idx][0], r_pairs, sizeof(r_pairs));
+    std::memcpy(g_stpl_pairs[slot_idx][1], s_pairs, sizeof(s_pairs));
+    std::memcpy(g_stpl_pairs[slot_idx][2], rs_pairs, sizeof(rs_pairs));
+
+    // Wire immutable read-only CVector<(i32, i32)> fields (+0x48 reg, +0x60 sup, +0x78 regsup)
+    *reinterpret_cast<const void**>(mem + 0x48) = g_stpl_pairs[slot_idx][0];
+    *reinterpret_cast<int32_t*>(mem + 0x50)     = static_cast<int32_t>(r_cnt);
+    *reinterpret_cast<int32_t*>(mem + 0x54)     = static_cast<int32_t>(r_cnt);
+
+    if (s_cnt > 0) {
+        *reinterpret_cast<const void**>(mem + 0x60) = g_stpl_pairs[slot_idx][1];
+        *reinterpret_cast<int32_t*>(mem + 0x68)     = static_cast<int32_t>(s_cnt);
+        *reinterpret_cast<int32_t*>(mem + 0x6c)     = static_cast<int32_t>(s_cnt);
+    }
+    if (rs_cnt > 0) {
+        *reinterpret_cast<const void**>(mem + 0x78) = g_stpl_pairs[slot_idx][2];
+        *reinterpret_cast<int32_t*>(mem + 0x80)     = static_cast<int32_t>(rs_cnt);
+        *reinterpret_cast<int32_t*>(mem + 0x84)     = static_cast<int32_t>(rs_cnt);
+    }
+
+    *reinterpret_cast<int32_t*>(mem + 0x90)   = reinforce_prio;
+    *reinterpret_cast<int32_t*>(mem + 0x94)   = -1; // preserve country's own icon
+    *reinterpret_cast<uintptr_t*>(mem + 0x98) = 0;  // preserve country's historical division names group
+    mem[0xa0]                                 = 0;  // no replace_with chain; year/tech selector switches automatically
+
+    g_stpl_ptrs[slot_idx].store(reinterpret_cast<uintptr_t>(mem), std::memory_order_release);
+    return true;
+}
+
+static void apply_ai_smart_templates_once() {
+    if (g_exe_base == 0) return;
+    const auto* db = *reinterpret_cast<const uint8_t* const*>(g_exe_base + RVA_SUBUNIT_DB_PTR);
+    if (!db || *reinterpret_cast<const int32_t*>(db + 0x4c) <= 1) {
+        return; // Wait until CSubUnitDatabase finishes loading
+    }
+    bool expected = false;
+    if (!g_ai_smart_templates_applied.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+
+    int def_changed = 0;
+    def_changed += ndef_lower_i32("AI_UPDATE_ROLES_FREQUENCY_HOURS", RVA_NDEF_UPDATE_ROLES_HRS, 24);
+    def_changed += ndef_lower_fp64("DESIRE_USE_XP_TO_UNLOCK_ARMY_SPIRIT", RVA_NDEF_XP_ARMY_SPIRIT, 20000LL);
+
+    if (!verify_sig(g_exe_base + RVA_CAITPL_CTOR, SIG_CAITPL_CTOR, sizeof(SIG_CAITPL_CTOR)) ||
+        !verify_sig(g_exe_base + RVA_SUBUNIT_IS_UNLOCKED, SIG_SUBUNIT_IS_UNLOCKED, sizeof(SIG_SUBUNIT_IS_UNLOCKED))) {
+        char msg[256];
+        std::snprintf(
+            msg, sizeof(msg),
+            "[hoi4-accel] AI Smart Templates: ctor/unlock sig mismatch (defines_tuned=%d/2)\r\n",
+            def_changed
+        );
+        append_log_line(msg);
+        return;
+    }
+
+    g_tok_stpl_role_inf.store(resolve_token_win("infantry"), std::memory_order_release);
+    g_tok_stpl_role_arm.store(resolve_token_win("armor"), std::memory_order_release);
+    g_tok_stpl_role_mot.store(resolve_token_win("motorized"), std::memory_order_release);
+    g_tok_stpl_role_mobile.store(resolve_token_win("mobile"), std::memory_order_release);
+    g_tok_stpl_role_mech.store(resolve_token_win("mechanized"), std::memory_order_release);
+    g_tok_stpl_role_mech_assault.store(resolve_token_win("mechanized_assault"), std::memory_order_release);
+    g_tok_stpl_role_mtn.store(resolve_token_win("mountaineers"), std::memory_order_release);
+    g_tok_stpl_role_mar.store(resolve_token_win("marines"), std::memory_order_release);
+    g_tok_stpl_role_gar.store(resolve_token_win("garrison"), std::memory_order_release);
+
+    int32_t t_inf = -1, t_lt = -1, t_med = -1, t_hvy = -1, t_mod = -1, t_mot = -1, t_mech = -1, t_mtn = -1, t_mar = -1, t_tmp = -1;
+    const uint8_t* p_tmp = nullptr;
+    const uint8_t* p_art = nullptr;
+    const uint8_t* p_at = nullptr;
+    const uint8_t* p_lt = nullptr;
+    const uint8_t* p_med = nullptr;
+    const uint8_t* p_mod = nullptr;
+    const uint8_t* p_mot = nullptr;
+    const uint8_t* p_mech = nullptr;
+    const uint8_t* p_mart = nullptr;
+    const uint8_t* p_mtn = nullptr;
+    const uint8_t* p_mar = nullptr;
+
+    lookup_valid_subunit_win(db, "infantry",              0, &t_inf,  &p_tmp);
+    lookup_valid_subunit_win(db, "artillery_brigade",     0, &t_tmp,  &p_art);
+    lookup_valid_subunit_win(db, "anti_tank_brigade",     0, &t_tmp,  &p_at);
+    lookup_valid_subunit_win(db, "light_armor",           0, &t_lt,   &p_lt);
+    lookup_valid_subunit_win(db, "medium_armor",          0, &t_med,  &p_med);
+    lookup_valid_subunit_win(db, "heavy_armor",           0, &t_hvy,  &p_tmp);
+    lookup_valid_subunit_win(db, "modern_armor",          0, &t_mod,  &p_mod);
+    lookup_valid_subunit_win(db, "motorized",             0, &t_mot,  &p_mot);
+    lookup_valid_subunit_win(db, "mechanized",            0, &t_mech, &p_mech);
+    lookup_valid_subunit_win(db, "mot_artillery_brigade", 0, &t_tmp,  &p_mart);
+    lookup_valid_subunit_win(db, "mountaineers",          0, &t_mtn,  &p_mtn);
+    lookup_valid_subunit_win(db, "marine",                0, &t_mar,  &p_mar);
+
+    g_tok_sub_inf.store(t_inf, std::memory_order_release);
+    g_tok_sub_light_arm.store(t_lt, std::memory_order_release);
+    g_tok_sub_med_arm.store(t_med, std::memory_order_release);
+    g_tok_sub_heavy_arm.store(t_hvy, std::memory_order_release);
+    g_tok_sub_mod_arm.store(t_mod, std::memory_order_release);
+    g_tok_sub_mot.store(t_mot, std::memory_order_release);
+    g_tok_sub_mech.store(t_mech, std::memory_order_release);
+    g_tok_sub_mtn.store(t_mtn, std::memory_order_release);
+    g_tok_sub_mar.store(t_mar, std::memory_order_release);
+
+    g_sub_ptr_art_brig.store(reinterpret_cast<uintptr_t>(p_art), std::memory_order_release);
+    g_sub_ptr_at_brig.store(reinterpret_cast<uintptr_t>(p_at), std::memory_order_release);
+    g_sub_ptr_light_arm.store(reinterpret_cast<uintptr_t>(p_lt), std::memory_order_release);
+    g_sub_ptr_med_arm.store(reinterpret_cast<uintptr_t>(p_med), std::memory_order_release);
+    g_sub_ptr_mod_arm.store(reinterpret_cast<uintptr_t>(p_mod), std::memory_order_release);
+    g_sub_ptr_mot.store(reinterpret_cast<uintptr_t>(p_mot), std::memory_order_release);
+    g_sub_ptr_mech.store(reinterpret_cast<uintptr_t>(p_mech), std::memory_order_release);
+    g_sub_ptr_mot_art.store(reinterpret_cast<uintptr_t>(p_mart), std::memory_order_release);
+    g_sub_ptr_mtn.store(reinterpret_cast<uintptr_t>(p_mtn), std::memory_order_release);
+    g_sub_ptr_mar.store(reinterpret_cast<uintptr_t>(p_mar), std::memory_order_release);
+
+    static const char* const sup_inf_min[]  = {"engineer", "artillery", "anti_air"};
+    static const char* const rsup_inf_min[] = {"anti_air_battery"};
+    static const char* const sup_inf_36[]   = {"engineer", "artillery", "anti_air", "recon"};
+    static const char* const rsup_inf_36[]  = {"fire_support"};
+    static const char* const sup_inf_full[] = {"engineer", "artillery", "anti_air", "anti_tank", "logistics_company"};
+    static const char* const rsup_inf_full[]= {"anti_air_battery", "anti_tank_battery", "fire_support"};
+    static const char* const sup_arm_early[]= {"engineer", "logistics_company", "artillery", "anti_air", "mot_recon"};
+    static const char* const sup_arm_late[] = {"engineer", "logistics_company", "anti_air", "maintenance_company", "signal_company"};
+    static const char* const sup_mech[]     = {"engineer", "artillery", "anti_air", "logistics_company", "signal_company"};
+    static const char* const rsup_mob[]     = {"anti_air_battery", "mot_fire_support"};
+    static const char* const sup_spec[]     = {"engineer", "artillery", "anti_air", "logistics_company", "recon"};
+    static const char* const rsup_spec[]    = {"anti_air_battery", "fire_support"};
+    static const char* const sup_gar[]      = {"engineer", "artillery"};
+
+    static const StplRegSpec r_inf9[]     = {{"infantry", 9}};
+    static const StplRegSpec r_inf9a1[]   = {{"infantry", 9}, {"artillery_brigade", 1}};
+    static const StplRegSpec r_inf9a2[]   = {{"infantry", 9}, {"artillery_brigade", 2}};
+    static const StplRegSpec r_inf9a2t1[] = {{"infantry", 9}, {"artillery_brigade", 2}, {"anti_tank_brigade", 1}};
+    static const StplRegSpec r_arm_lt[]   = {{"light_armor", 5}, {"motorized", 5}};
+    static const StplRegSpec r_arm_m39[]  = {{"medium_armor", 7}, {"motorized", 8}};
+    static const StplRegSpec r_arm_m41[]  = {{"medium_armor", 9}, {"motorized", 8}};
+    static const StplRegSpec r_arm_mch[]  = {{"medium_armor", 9}, {"mechanized", 9}};
+    static const StplRegSpec r_arm_mod[]  = {{"modern_armor", 9}, {"mechanized", 9}};
+    static const StplRegSpec r_mot10[]    = {{"motorized", 10}};
+    static const StplRegSpec r_mot9a2[]   = {{"motorized", 9}, {"mot_artillery_brigade", 2}};
+    static const StplRegSpec r_mch12[]    = {{"mechanized", 12}};
+    static const StplRegSpec r_mch12a2[]  = {{"mechanized", 12}, {"mot_artillery_brigade", 2}};
+    static const StplRegSpec r_mtn9[]     = {{"mountaineers", 9}};
+    static const StplRegSpec r_mtn8a3[]   = {{"mountaineers", 8}, {"artillery_brigade", 3}};
+    static const StplRegSpec r_mar9[]     = {{"marine", 9}};
+    static const StplRegSpec r_mar12a2[]  = {{"marine", 12}, {"artillery_brigade", 2}};
+    static const StplRegSpec r_gar6[]     = {{"infantry", 6}};
+
+    size_t built = 0;
+    if (build_synth_template_win(db, STPL_INF_MINOR,  "acc_inf_min", 1, r_inf9,     1, sup_inf_min,   3, rsup_inf_min,  1)) ++built;
+    if (build_synth_template_win(db, STPL_INF_36,     "acc_inf_36",  1, r_inf9,     1, sup_inf_36,    4, rsup_inf_36,   1)) ++built;
+    if (build_synth_template_win(db, STPL_INF_39,     "acc_inf_39",  1, r_inf9a1,   2, sup_inf_full,  5, rsup_inf_full, 3)) ++built;
+    if (build_synth_template_win(db, STPL_INF_41,     "acc_inf_41",  1, r_inf9a2,   2, sup_inf_full,  5, rsup_inf_full, 3)) ++built;
+    if (build_synth_template_win(db, STPL_INF_43,     "acc_inf_43",  1, r_inf9a2t1, 3, sup_inf_full,  5, rsup_inf_full, 3)) ++built;
+
+    if (build_synth_template_win(db, STPL_ARM_LIGHT,  "acc_arm_lt",  2, r_arm_lt,   2, sup_arm_early, 5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_ARM_MED39,  "acc_arm_m39", 2, r_arm_m39,  2, sup_arm_early, 5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_ARM_MED41,  "acc_arm_m41", 2, r_arm_m41,  2, sup_arm_late,  5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_ARM_MECH42, "acc_arm_mch", 2, r_arm_mch,  2, sup_arm_late,  5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_ARM_MOD45,  "acc_arm_mod", 2, r_arm_mod,  2, sup_arm_late,  5, rsup_mob,      2)) ++built;
+
+    if (build_synth_template_win(db, STPL_MOT_BASIC,  "acc_mot_bas", 1, r_mot10,    1, sup_arm_early, 5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_MOT_39,     "acc_mot_39",  1, r_mot9a2,   2, sup_arm_early, 5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_MECH_BASIC, "acc_mch_bas", 1, r_mch12,    1, sup_mech,      5, rsup_mob,      2)) ++built;
+    if (build_synth_template_win(db, STPL_MECH_42,    "acc_mch_42",  1, r_mch12a2,  2, sup_mech,      5, rsup_mob,      2)) ++built;
+
+    if (build_synth_template_win(db, STPL_MTN_18,     "acc_mtn_18",  2, r_mtn9,     1, sup_spec,      5, rsup_spec,     2)) ++built;
+    if (build_synth_template_win(db, STPL_MTN_25,     "acc_mtn_25",  2, r_mtn8a3,   2, sup_spec,      5, rsup_spec,     2)) ++built;
+    if (build_synth_template_win(db, STPL_MAR_18,     "acc_mar_18",  2, r_mar9,     1, sup_spec,      5, rsup_spec,     2)) ++built;
+    if (build_synth_template_win(db, STPL_MAR_30,     "acc_mar_30",  2, r_mar12a2,  2, sup_spec,      5, rsup_spec,     2)) ++built;
+
+    if (build_synth_template_win(db, STPL_GAR_12,     "acc_gar_12",  0, r_gar6,     1, sup_gar,       2, nullptr,       0)) ++built;
+
+    if (built > 0) {
+        g_smart_templates_ready.store(true, std::memory_order_release);
+    }
+    char msg[256];
+    std::snprintf(
+        msg, sizeof(msg),
+        "[hoi4-accel] AI Smart Templates active: %zu/%zu year/tech/industry meta templates built + %d/2 XP/role defines tuned\r\n",
+        built, STPL_COUNT, def_changed
+    );
+    append_log_line(msg);
+}
+
+static bool orig_entry_has_any_reg_win(const uint8_t* entry, const int32_t* allowed, size_t n_allowed) {
+    int32_t len = *reinterpret_cast<const int32_t*>(entry + 0x54);
+    const auto* data = *reinterpret_cast<const int32_t* const*>(entry + 0x48);
+    if (!data || len <= 0 || len > 32) return false;
+    for (int32_t i = 0; i < len; ++i) {
+        int32_t tok = data[i * 2];
+        if (tok > 0) {
+            for (size_t j = 0; j < n_allowed; ++j) {
+                if (tok == allowed[j]) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_sub_unlocked_win(const std::atomic<uintptr_t>& sub_atomic, const uint32_t* tag) {
+    const auto* sub = reinterpret_cast<const uint8_t*>(sub_atomic.load(std::memory_order_relaxed));
+    if (!sub || g_exe_base == 0) return false;
+    auto check = reinterpret_cast<SubUnitUnlockedWinFn>(g_exe_base + RVA_SUBUNIT_IS_UNLOCKED);
+    return check(sub, tag) != 0;
+}
+
+extern "C" uint8_t* hook_pick_target_entry(
+    uint8_t* designer,
+    const uint8_t* role_entry,
+    const uint8_t* country_templates,
+    const uint8_t* flags
+) {
+    auto orig = reinterpret_cast<PickTargetEntryWinFn>(
+        g_orig_pick_target_entry.load(std::memory_order_relaxed)
+    );
+    uint8_t* orig_entry = orig(designer, role_entry, country_templates, flags);
+    if (!orig_entry || !designer || !role_entry ||
+        !g_smart_templates_ready.load(std::memory_order_acquire) || g_exe_base == 0) {
+        return orig_entry;
+    }
+
+    auto* owner = *reinterpret_cast<uint8_t* const*>(designer + 0x08);
+    if (!owner) return orig_entry;
+    const auto* owner_vt = *reinterpret_cast<const uintptr_t* const*>(owner);
+    if (!owner_vt || owner_vt[0x08 / 8] == 0) return orig_entry;
+    uint8_t* base_ai = reinterpret_cast<BaseAiResolveWinFn>(owner_vt[0x08 / 8])(owner);
+    if (!base_ai) return orig_entry;
+
+    const uint32_t* tag = reinterpret_cast<BaseAiGetTagWinFn>(g_exe_base + RVA_BASE_AI_GET_TAG)(base_ai);
+    if (!tag || *tag == 0) return orig_entry;
+    uint8_t* country = reinterpret_cast<BaseAiResolveWinFn>(g_exe_base + RVA_BASE_AI_GET_COUNTRY)(base_ai);
+    if (!country) return orig_entry;
+    if (reinterpret_cast<CountryHasHumanFn>(g_exe_base + RVA_COUNTRY_HAS_HUMAN)(country) != 0) {
+        return orig_entry;
+    }
+
+    const auto* gs = *reinterpret_cast<const uint8_t* const*>(g_exe_base + RVA_GAMESTATE_PTR);
+    if (!gs) return orig_entry;
+    int32_t raw_date = *reinterpret_cast<const int32_t*>(gs + OFF_GS_CDATE_HOURS);
+    uint32_t year = static_cast<uint32_t>(raw_date - 0x029c55c0) / 8760U;
+    if (year < 1930U || year > 1960U) return orig_entry;
+
+    const auto* constr = *reinterpret_cast<const uint8_t* const*>(country + OFF_COUNTRY_CONSTR_PTR);
+    if (!constr) return orig_entry;
+    int64_t raw_fac = *reinterpret_cast<const int64_t*>(constr + 0x2d0);
+    if (raw_fac < 0 || raw_fac > 500000000LL) return orig_entry;
+    int32_t total_fac = static_cast<int32_t>(raw_fac / 100000LL);
+
+    int32_t role_tok = *reinterpret_cast<const int32_t*>(role_entry + 0x3c);
+    int tier = -1;
+
+    if (role_tok == g_tok_stpl_role_inf.load(std::memory_order_relaxed)) {
+        int32_t t_inf = g_tok_sub_inf.load(std::memory_order_relaxed);
+        if (t_inf > 0 && orig_entry_has_any_reg_win(orig_entry, &t_inf, 1)) {
+            bool has_art = is_sub_unlocked_win(g_sub_ptr_art_brig, tag);
+            bool has_at  = is_sub_unlocked_win(g_sub_ptr_at_brig, tag);
+            if (total_fac < 12) {
+                tier = static_cast<int>(STPL_INF_MINOR);
+            } else if (year < 1939U || !has_art) {
+                tier = static_cast<int>(STPL_INF_36);
+            } else if (year >= 1943U && total_fac >= 70 && has_at) {
+                tier = static_cast<int>(STPL_INF_43);
+            } else if ((year >= 1941U && total_fac >= 30) || (year >= 1943U && total_fac >= 25)) {
+                tier = static_cast<int>(STPL_INF_41);
+            } else {
+                tier = static_cast<int>(STPL_INF_39);
+            }
+        }
+    } else if (role_tok == g_tok_stpl_role_arm.load(std::memory_order_relaxed)) {
+        int32_t allowed[4] = {
+            g_tok_sub_light_arm.load(std::memory_order_relaxed),
+            g_tok_sub_med_arm.load(std::memory_order_relaxed),
+            g_tok_sub_heavy_arm.load(std::memory_order_relaxed),
+            g_tok_sub_mod_arm.load(std::memory_order_relaxed),
+        };
+        if (orig_entry_has_any_reg_win(orig_entry, allowed, 4)) {
+            bool has_mod  = is_sub_unlocked_win(g_sub_ptr_mod_arm, tag);
+            bool has_med  = is_sub_unlocked_win(g_sub_ptr_med_arm, tag);
+            bool has_lt   = is_sub_unlocked_win(g_sub_ptr_light_arm, tag);
+            bool has_mot  = is_sub_unlocked_win(g_sub_ptr_mot, tag);
+            bool has_mech = is_sub_unlocked_win(g_sub_ptr_mech, tag);
+            if (has_mod && has_mech) {
+                tier = static_cast<int>(STPL_ARM_MOD45);
+            } else if (has_med && has_mech && year >= 1941U && total_fac >= 45) {
+                tier = static_cast<int>(STPL_ARM_MECH42);
+            } else if (has_med && has_mot && year >= 1941U && total_fac >= 45) {
+                tier = static_cast<int>(STPL_ARM_MED41);
+            } else if (has_med && has_mot) {
+                tier = static_cast<int>(STPL_ARM_MED39);
+            } else if (has_lt && has_mot) {
+                tier = static_cast<int>(STPL_ARM_LIGHT);
+            }
+        }
+    } else if (role_tok == g_tok_stpl_role_mot.load(std::memory_order_relaxed) ||
+               role_tok == g_tok_stpl_role_mobile.load(std::memory_order_relaxed)) {
+        int32_t allowed[2] = {
+            g_tok_sub_mot.load(std::memory_order_relaxed),
+            g_tok_sub_mech.load(std::memory_order_relaxed),
+        };
+        if (orig_entry_has_any_reg_win(orig_entry, allowed, 2)) {
+            bool has_mech = is_sub_unlocked_win(g_sub_ptr_mech, tag);
+            bool has_mot  = is_sub_unlocked_win(g_sub_ptr_mot, tag);
+            bool has_mart = is_sub_unlocked_win(g_sub_ptr_mot_art, tag);
+            if (has_mech && year >= 1942U && total_fac >= 40) {
+                tier = static_cast<int>(has_mart ? STPL_MECH_42 : STPL_MECH_BASIC);
+            } else if (has_mot) {
+                tier = static_cast<int>((year >= 1939U && total_fac >= 20 && has_mart) ? STPL_MOT_39 : STPL_MOT_BASIC);
+            }
+        }
+    } else if (role_tok == g_tok_stpl_role_mech.load(std::memory_order_relaxed) ||
+               role_tok == g_tok_stpl_role_mech_assault.load(std::memory_order_relaxed)) {
+        int32_t allowed[2] = {
+            g_tok_sub_mech.load(std::memory_order_relaxed),
+            g_tok_sub_mot.load(std::memory_order_relaxed),
+        };
+        if (orig_entry_has_any_reg_win(orig_entry, allowed, 2)) {
+            bool has_mech = is_sub_unlocked_win(g_sub_ptr_mech, tag);
+            bool has_mot  = is_sub_unlocked_win(g_sub_ptr_mot, tag);
+            bool has_mart = is_sub_unlocked_win(g_sub_ptr_mot_art, tag);
+            if (has_mech) {
+                tier = static_cast<int>((total_fac >= 30 && has_mart) ? STPL_MECH_42 : STPL_MECH_BASIC);
+            } else if (has_mot && year >= 1939U && total_fac >= 20 && has_mart) {
+                tier = static_cast<int>(STPL_MOT_39);
+            }
+        }
+    } else if (role_tok == g_tok_stpl_role_mtn.load(std::memory_order_relaxed)) {
+        int32_t t_mtn = g_tok_sub_mtn.load(std::memory_order_relaxed);
+        if (t_mtn > 0 && orig_entry_has_any_reg_win(orig_entry, &t_mtn, 1) &&
+            is_sub_unlocked_win(g_sub_ptr_mtn, tag)) {
+            bool has_art = is_sub_unlocked_win(g_sub_ptr_art_brig, tag);
+            tier = static_cast<int>((year >= 1939U && total_fac >= 25 && has_art) ? STPL_MTN_25 : STPL_MTN_18);
+        }
+    } else if (role_tok == g_tok_stpl_role_mar.load(std::memory_order_relaxed)) {
+        int32_t t_mar = g_tok_sub_mar.load(std::memory_order_relaxed);
+        if (t_mar > 0 && orig_entry_has_any_reg_win(orig_entry, &t_mar, 1) &&
+            is_sub_unlocked_win(g_sub_ptr_mar, tag)) {
+            bool has_art = is_sub_unlocked_win(g_sub_ptr_art_brig, tag);
+            tier = static_cast<int>((year >= 1940U && total_fac >= 30 && has_art) ? STPL_MAR_30 : STPL_MAR_18);
+        }
+    } else if (role_tok == g_tok_stpl_role_gar.load(std::memory_order_relaxed)) {
+        int32_t t_inf = g_tok_sub_inf.load(std::memory_order_relaxed);
+        if (t_inf > 0 && orig_entry_has_any_reg_win(orig_entry, &t_inf, 1)) {
+            tier = static_cast<int>(STPL_GAR_12);
+        }
+    }
+
+    if (tier >= 0 && static_cast<size_t>(tier) < STPL_COUNT) {
+        uintptr_t synth = g_stpl_ptrs[static_cast<size_t>(tier)].load(std::memory_order_relaxed);
+        if (synth != 0) {
+            g_ai_smart_templates_served.fetch_add(1, std::memory_order_relaxed);
+            return reinterpret_cast<uint8_t*>(synth);
+        }
+    }
+    return orig_entry;
+}
+
 static void apply_ai_smart_armor_once() {
     bool expected = false;
     if (!g_ai_smart_armor_defines_applied.compare_exchange_strong(
@@ -3554,13 +4109,13 @@ static void apply_ai_smart_armor_once() {
 
     int changed = 0;
     changed += ndef_raise_i32("UPGRADES_DEFICIT_LIMIT_DAYS",                    RVA_NDEF_UPG_DEFICIT_DAYS,  210, true);
-    changed += ndef_raise_fp64("UPGRADE_PERCENTAGE_OF_FORCES",                  RVA_NDEF_UPG_PCT_FORCES,    35000LL, true);
-    changed += ndef_lower_i32("UPGRADE_DIVISION_RELUCTANCE",                    RVA_NDEF_UPG_DIV_RELUCT,    4);
+    changed += ndef_raise_fp64("UPGRADE_PERCENTAGE_OF_FORCES",                  RVA_NDEF_UPG_PCT_FORCES,    50000LL, true);
+    changed += ndef_lower_i32("UPGRADE_DIVISION_RELUCTANCE",                    RVA_NDEF_UPG_DIV_RELUCT,    2);
     changed += ndef_lower_i32("DEFAULT_MODULE_VARIANT_CREATION_XP_CUTOFF_LAND", RVA_NDEF_VAR_XP_MOD_LAND,   20);
     changed += ndef_lower_i32("DEFAULT_LEGACY_VARIANT_CREATION_XP_CUTOFF_LAND", RVA_NDEF_VAR_XP_LEG_LAND,   20);
     changed += ndef_lower_i32("VARIANT_CREATION_XP_RESERVE_LAND",               RVA_NDEF_VAR_XP_RES_LAND,   30);
     changed += ndef_raise_fp64("DESIRE_USE_XP_TO_UPGRADE_LAND_EQUIPMENT",       RVA_NDEF_XP_UPG_LAND_EQ,    200000LL, true);
-    changed += ndef_raise_fp64("DESIRE_USE_XP_TO_UPDATE_LAND_TEMPLATE",         RVA_NDEF_XP_UPD_LAND_TMPL,  250000LL, true);
+    changed += ndef_raise_fp64("DESIRE_USE_XP_TO_UPDATE_LAND_TEMPLATE",         RVA_NDEF_XP_UPD_LAND_TMPL,  400000LL, true);
     changed += ndef_raise_fp64("ASSIGN_TANKS_TO_WAR_FRONT",                     RVA_NDEF_ASSIGN_TANKS_WAR,  1000000LL, true);
 
     char msg[256];
@@ -3905,7 +4460,7 @@ static void emit_report(uint64_t measured_hours) {
     uint64_t tf_fps = (tf_ns > 0) ? (1000000000ULL / tf_ns) : 0;
     uint64_t sf_fps = g_smooth_fps.load(std::memory_order_relaxed);
 
-    put("\r\n================ HOI4 ACCEL v1.6.0-win64 REPORT ================\r\n");
+    put("\r\n================ HOI4 ACCEL v1.7.0-win64 REPORT ================\r\n");
     put("Measured Hours : %llu (%.2f game days)\r\n",
         static_cast<unsigned long long>(measured_hours), days);
     put("Wall Time      : %.3f s\r\n", wall_s);
@@ -3913,7 +4468,7 @@ static void emit_report(uint64_t measured_hours) {
         hours_per_sec, days_per_sec, ms_per_day);
     put("CPU Utilization: %.2fs CPU in %.2fs wall  =>  %.2f active cores (of %lu logical)\r\n",
         cpu_s, wall_s, active_cores, static_cast<unsigned long>(si.dwNumberOfProcessors));
-    put("Config         : target_fps=%llu smooth_fps=%llu fast_alloc=%d fast_mod=%d country_grain=%d civil_war_fix=%d ai_smart_supply=%d ai_capture_empty=%d ai_smart_airbase=%d ai_tactical_prudence=%d ai_smart_naval=%d ai_smart_air=%d ai_smart_economy=%d ai_division_cap=%d ai_anti_waterworld=%d ai_smart_armor=%d ai_smart_peace=%d ai_throttle_minors=%d fast_sched=%d fast_wait=%d fast_yield=%d no_job_clock=%d affinity=%d quiet_log=%d fast_save=%d no_telemetry=%d\r\n",
+    put("Config         : target_fps=%llu smooth_fps=%llu fast_alloc=%d fast_mod=%d country_grain=%d civil_war_fix=%d ai_smart_supply=%d ai_capture_empty=%d ai_smart_airbase=%d ai_tactical_prudence=%d ai_smart_naval=%d ai_smart_air=%d ai_smart_economy=%d ai_division_cap=%d ai_anti_waterworld=%d ai_smart_templates=%d ai_smart_armor=%d ai_smart_peace=%d ai_throttle_minors=%d fast_sched=%d fast_wait=%d fast_yield=%d no_job_clock=%d affinity=%d quiet_log=%d fast_save=%d no_telemetry=%d\r\n",
         static_cast<unsigned long long>(tf_fps),
         static_cast<unsigned long long>(sf_fps),
         g_fast_alloc_enabled.load() ? 1 : 0,
@@ -3929,6 +4484,7 @@ static void emit_report(uint64_t measured_hours) {
         g_ai_smart_economy_enabled.load() ? 1 : 0,
         g_ai_division_cap_enabled.load() ? 1 : 0,
         g_ai_anti_waterworld_enabled.load() ? 1 : 0,
+        g_ai_smart_templates_enabled.load() ? 1 : 0,
         g_ai_smart_armor_enabled.load() ? 1 : 0,
         g_ai_smart_peace_enabled.load() ? 1 : 0,
         g_ai_throttle_minors_enabled.load() ? 1 : 0,
@@ -4048,6 +4604,12 @@ static void emit_report(uint64_t measured_hours) {
     if (g_ai_anti_waterworld_enabled.load()) {
         put("AntiWaterworld : Convoy defense, sea-zone avoidance & garrison/expeditionary hygiene active (applied=%d)\r\n",
             g_ai_anti_waterworld_applied.load() ? 1 : 0);
+    }
+    if (g_ai_smart_templates_enabled.load()) {
+        put("SmartTemplates : %llu year/tech/industry meta template targets served (ready=%d, defines_applied=%d)\r\n",
+            static_cast<unsigned long long>(g_ai_smart_templates_served.load()),
+            g_smart_templates_ready.load() ? 1 : 0,
+            g_ai_smart_templates_applied.load() ? 1 : 0);
     }
     put("NDefResolver   : %llu defines scanned in .text | %llu auto-resolved by name+type | %llu fallback\r\n",
         static_cast<unsigned long long>(g_ndef_scanned_total.load()),
@@ -4173,12 +4735,12 @@ static void maybe_emit_exit_report() {
         char summary[1024];
         std::snprintf(
             summary, sizeof(summary),
-            "\r\n================ HOI4 ACCEL v1.6.0-win64 SESSION SUMMARY ================\r\n"
+            "\r\n================ HOI4 ACCEL v1.7.0-win64 SESSION SUMMARY ================\r\n"
             "Wall Time      : %.1f s | Frames: %llu | Unpaused FPS: %.1f\r\n"
             "NDefResolver   : %llu scanned | %llu auto-resolved | %llu fallback\r\n"
             "CaptureEmpty   : %llu captured (%llu Hub/Port/VP priority)\r\n"
             "SmartSupply    : %llu wartime land supply_node hubs queued\r\n"
-            "SmartAirbase   : %llu air_base boosts | SmartArmor: %llu boosts | DivisionCap: %llu clamps | SmartPeace: %llu adjusts\r\n"
+            "SmartAirbase   : %llu air_base boosts | SmartArmor: %llu boosts | DivisionCap: %llu clamps | SmartTemplates: %llu | SmartPeace: %llu adjusts\r\n"
             "MinorAIThrot   : %llu skipped / %llu executed | QuietLog: %llu spam suppressed | FastSave v2: %llu flushes / %llu zlib\r\n"
             "Tracked 30d    : %llu full game days logged (set profile=1 in hoi4_accel.ini for full zone breakdown)\r\n"
             "=========================================================================\r\n",
@@ -4194,6 +4756,7 @@ static void maybe_emit_exit_report() {
             static_cast<unsigned long long>(g_airbase_prio_boosts.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_ai_armor_strategy_boosts.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_ai_div_cap_clamps.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_ai_smart_templates_served.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_peace_bordergore_adjusts.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_minor_ai_skipped.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_minor_ai_executed.load(std::memory_order_relaxed)),
@@ -4293,7 +4856,7 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
     std::snprintf(
         hdr,
         sizeof(hdr),
-        "[hoi4-accel v1.6.0-win64] Attached to hoi4.exe (pid=%lu, base=0x%llx, preset=%s, text=0x%llx..0x%llx)\r\n",
+        "[hoi4-accel v1.7.0-win64] Attached to hoi4.exe (pid=%lu, base=0x%llx, preset=%s, text=0x%llx..0x%llx)\r\n",
         static_cast<unsigned long>(GetCurrentProcessId()),
         static_cast<unsigned long long>(g_exe_base),
         preset,
@@ -4368,6 +4931,23 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
                                    get_cfg_bool("HOI4_ACCEL_AI_ANTI_WATERWORLD", L"ai_anti_waterworld", def_core);
     if (want_ai_anti_waterworld) {
         g_ai_anti_waterworld_enabled.store(true, std::memory_order_release);
+    }
+    bool want_ai_smart_templates = !noop_mode &&
+                                   get_cfg_bool("HOI4_ACCEL_AI_SMART_TEMPLATES", L"ai_smart_templates", def_core);
+    if (want_ai_smart_templates) {
+        g_ai_smart_templates_enabled.store(true, std::memory_order_release);
+        uintptr_t tramp_tpl = install_trampoline_hook(
+            g_exe_base + RVA_PICK_TARGET_ENTRY,
+            SIG_PICK_TARGET_ENTRY,
+            sizeof(SIG_PICK_TARGET_ENTRY),
+            reinterpret_cast<uintptr_t>(&hook_pick_target_entry)
+        );
+        if (tramp_tpl != 0) {
+            g_orig_pick_target_entry.store(tramp_tpl, std::memory_order_release);
+            append_log_line("[hoi4-accel] Enabled AiSmartTemplates (PickTargetEntry @ 0x1149c60 + 19 year/tech/industry meta templates)\r\n");
+        } else {
+            append_log_line("[hoi4-accel] AiSmartTemplates: PickTargetEntry sig mismatch, keeping XP/role defines active\r\n");
+        }
     }
     bool want_ai_smart_airbase = !noop_mode &&
                                  get_cfg_bool("HOI4_ACCEL_AI_SMART_AIRBASE", L"ai_smart_airbase", def_core);
@@ -4479,6 +5059,7 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
                             want_ai_smart_economy ||
                             want_ai_division_cap ||
                             want_ai_anti_waterworld ||
+                            want_ai_smart_templates ||
                             want_ai_smart_armor ||
                             want_ai_smart_peace;
     if (need_frame_hooks) {

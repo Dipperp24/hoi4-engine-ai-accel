@@ -1,4 +1,4 @@
-//! hoi4-rust-accel v1.6.0: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.x)
+//! hoi4-rust-accel v1.7.0: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.x)
 //!
 //! Features (non-destructive LD_PRELOAD, configurable via `hoi4_accel.ini` or `HOI4_ACCEL_*` env vars):
 //!   1. fast_sched / HOI4_ACCEL_FAST_SCHED=1       : Lock-free zero-bounce Rust worker scheduler (PopTaskOrWait @ 0x3666d70).
@@ -24,11 +24,12 @@
 //!  21. ai_smart_economy / HOI4_ACCEL_AI_SMART_ECONOMY=1 : Train/truck buffers, faster repairs, fuel discipline, best-MIO pick & anti-ally-flooding (10 NDefines::NAI).
 //!  22. ai_division_cap / HOI4_ACCEL_AI_DIVISION_CAP=1 : Factory/major/war-scaled native CalcWantedUnits (0x82d5e0) limiter + 7 anti-spam/template-hygiene NDefines::NAI.
 //!  23. ai_anti_waterworld / HOI4_ACCEL_AI_ANTI_WATERWORLD=1 : Curbs ocean troop-shuffling, strengthens convoy defense/sea-zone avoidance & trims bloated garrisons/expeditionaries (17 NDefines::NAI).
-//!  24. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
-//!  25. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
-//!  26. fast_save / HOI4_ACCEL_FAST_SAVE=1         : FastSave v2 — eliminates blocking fsync() stalls (0x3672b60) & clamps zlib deflateInit2_ (0x359a670) to Z_BEST_SPEED (1).
-//!  27. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
-//!  + Patch-resilient runtime NDefines::NAI .text auto-resolver (all 128 defines) & automatic `hoi4_accel.log` live telemetry.
+//!  24. ai_smart_templates / HOI4_ACCEL_AI_SMART_TEMPLATES=1 : Year-, tech- & industry-scaled meta division templates via native PickTargetEntry hook (0x77f600) + fast XP/field-upgrade pipeline.
+//!  25. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
+//!  26. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
+//!  27. fast_save / HOI4_ACCEL_FAST_SAVE=1         : FastSave v2 — eliminates blocking fsync() stalls (0x3672b60) & clamps zlib deflateInit2_ (0x359a670) to Z_BEST_SPEED (1).
+//!  28. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
+//!  + Patch-resilient runtime NDefines::NAI .text auto-resolver (all 130 defines) & automatic `hoi4_accel.log` live telemetry.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -242,6 +243,18 @@ const OFF_NDEF_MAX_UNITS_AREA: usize = 0x4593f98;         // fp64 (75_000 -> 55_
 const OFF_NDEF_EXPED_PULL_DAYS: usize = 0x4594ab8;        // i32  (14 -> 30)
 const OFF_NDEF_EXPED_MAX_RATIO: usize = 0x4594a58;        // fp64 (30_000 -> 20_000)
 
+// v1.7: Year-, Tech- & Industry-Scaled AI Division Templates (PickTargetEntry @ 0x77f600 + CAITemplateEntry ctor + CSubUnitDatabase)
+const OFF_PICK_TARGET_ENTRY: usize = 0x77f600;
+const OFF_CAITPL_CTOR: usize = 0x85eb30;
+const CAITPL_SIZE: usize = 0x278;
+const OFF_SUBUNIT_DB_PTR: usize = 0x453db38;
+const OFF_SUBUNIT_DB_GET: usize = 0x24bf600;
+const OFF_SUBUNIT_IS_VALID_SLOT: usize = 0x24b6de0;
+const OFF_SUBUNIT_IS_UNLOCKED: usize = 0x24b52d0;
+const OFF_SUBUNIT_IS_ACTIVE: usize = 0x0c;
+const OFF_NDEF_UPDATE_ROLES_HRS: usize = 0x4595758;       // i32  (48 -> 24)
+const OFF_NDEF_XP_ARMY_SPIRIT: usize = 0x4592f18;         // fp64 (35_000 -> 20_000)
+
 // v1.1: Smart Airbase Expansion (CAIConstruction::GetBuildingQueuePrio + Air Coverage NDefines::NAI)
 const OFF_GET_BLDG_QUEUE_PRIO: usize = 0x74f4d0;
 const OFF_CONSTR_ITEM_INNER: usize = 0x78;
@@ -401,6 +414,12 @@ const SIG_DEFLATE_INIT2: [u8; 16] = [
     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x48, 0x8b, 0x44, 0x24,
     0x40,
 ];
+const SIG_PICK_TARGET_ENTRY: [u8; 21] = [
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x83,
+    0xbe, 0xa4, 0x01, 0x00, 0x00, 0x00,
+];
+const SIG_CAITPL_CTOR: [u8; 8] = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56];
+const SIG_SUBUNIT_IS_UNLOCKED: [u8; 8] = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56];
 
 // ============================================================================
 // Raw Linux libc / syscalls (zero external crate dependencies)
@@ -564,6 +583,20 @@ type DeflateInit2Fn = unsafe extern "C" fn(
     *const c_char,
     c_int,
 ) -> c_int;
+type PickTargetEntryFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, *const u8) -> *mut u8;
+type CaiTplCtorFn = unsafe extern "C" fn(*mut u8, *const LinCString, i32);
+type SubUnitDbGetFn = unsafe extern "C" fn(*const u8, i32) -> *const u8;
+type SubUnitValidSlotFn = unsafe extern "C" fn(*const u8, i32) -> u8;
+type SubUnitUnlockedFn = unsafe extern "C" fn(*const u8, *const u32) -> u8;
+
+#[repr(C)]
+struct LinCString {
+    ptr: *const u8,
+    len: usize,
+    sso: [u8; 16],
+    hash: u32,
+    _pad: u32,
+}
 
 unsafe extern "C" {
     fn mmap(
@@ -878,6 +911,67 @@ static AI_DIV_CAP_CLAMPS: AtomicU64 = AtomicU64::new(0);
 // v1.6 Module 23: Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene (17 NDefines::NAI)
 static AI_ANTI_WATERWORLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static AI_ANTI_WATERWORLD_APPLIED: AtomicBool = AtomicBool::new(false);
+
+// v1.7 Module 24: Year-, Tech- & Industry-Scaled AI Division Templates (PickTargetEntry hook)
+const STPL_COUNT: usize = 19;
+const STPL_INF_MINOR: usize = 0;
+const STPL_INF_36: usize = 1;
+const STPL_INF_39: usize = 2;
+const STPL_INF_41: usize = 3;
+const STPL_INF_43: usize = 4;
+const STPL_ARM_LIGHT: usize = 5;
+const STPL_ARM_MED39: usize = 6;
+const STPL_ARM_MED41: usize = 7;
+const STPL_ARM_MECH42: usize = 8;
+const STPL_ARM_MOD45: usize = 9;
+const STPL_MOT_BASIC: usize = 10;
+const STPL_MOT_39: usize = 11;
+const STPL_MECH_BASIC: usize = 12;
+const STPL_MECH_42: usize = 13;
+const STPL_MTN_18: usize = 14;
+const STPL_MTN_25: usize = 15;
+const STPL_MAR_18: usize = 16;
+const STPL_MAR_30: usize = 17;
+const STPL_GAR_12: usize = 18;
+
+static AI_SMART_TEMPLATES_ENABLED: AtomicBool = AtomicBool::new(false);
+static AI_SMART_TEMPLATES_APPLIED: AtomicBool = AtomicBool::new(false);
+static SMART_TEMPLATES_READY: AtomicBool = AtomicBool::new(false);
+static ORIG_PICK_TARGET_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static AI_SMART_TEMPLATES_SERVED: AtomicU64 = AtomicU64::new(0);
+static STPL_PTRS: [AtomicUsize; STPL_COUNT] = [const { AtomicUsize::new(0) }; STPL_COUNT];
+static mut STPL_PAIRS: [[[[i32; 2]; 8]; 3]; STPL_COUNT] = [[[[0; 2]; 8]; 3]; STPL_COUNT];
+
+static TOK_STPL_ROLE_INF: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_ARM: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MOT: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MOBILE: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MECH: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MECH_ASSAULT: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MTN: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_MAR: AtomicI32 = AtomicI32::new(-1);
+static TOK_STPL_ROLE_GAR: AtomicI32 = AtomicI32::new(-1);
+
+static TOK_SUB_INF: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_LIGHT_ARM: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MED_ARM: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_HEAVY_ARM: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MOD_ARM: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MOT: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MECH: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MTN: AtomicI32 = AtomicI32::new(-1);
+static TOK_SUB_MAR: AtomicI32 = AtomicI32::new(-1);
+
+static SUB_PTR_ART_BRIG: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_AT_BRIG: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_LIGHT_ARM: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MED_ARM: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MOD_ARM: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MOT: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MECH: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MOT_ART: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MTN: AtomicUsize = AtomicUsize::new(0);
+static SUB_PTR_MAR: AtomicUsize = AtomicUsize::new(0);
 
 // v1.5: Dynamic ELF PT_LOAD bounds & Patch-Resilient Runtime NDefines::NAI Auto-Resolver
 static MOD_TEXT_START: AtomicUsize = AtomicUsize::new(0);
@@ -1228,7 +1322,7 @@ unsafe fn maybe_log_live_heartbeat(gs: *const u8, now: u64) {
         0.0
     };
     log_line(&format!(
-        "[hoi4-rust-accel] Live 30d (Y{} D{:03}): {:.1} ms/day ({:.1} FPS) | empty_cap={} (vip={}) | supply_hubs={} | airbase={} | armor={} | div_cap={} | peace={} | minor_skip={:.0}%",
+        "[hoi4-rust-accel] Live 30d (Y{} D{:03}): {:.1} ms/day ({:.1} FPS) | empty_cap={} (vip={}) | supply_hubs={} | airbase={} | armor={} | div_cap={} | tpl={} | peace={} | minor_skip={:.0}%",
         year,
         doy,
         ms_day,
@@ -1239,6 +1333,7 @@ unsafe fn maybe_log_live_heartbeat(gs: *const u8, now: u64) {
         AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
         AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
         AI_DIV_CAP_CLAMPS.load(Ordering::Relaxed),
+        AI_SMART_TEMPLATES_SERVED.load(Ordering::Relaxed),
         PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
         skip_pct,
     ));
@@ -1348,6 +1443,11 @@ unsafe extern "C" fn hook_session_update(app: *mut u8) {
                 && !AI_ANTI_WATERWORLD_APPLIED.load(Ordering::Relaxed)
             {
                 unsafe { apply_ai_anti_waterworld_once(pie_for_state) };
+            }
+            if AI_SMART_TEMPLATES_ENABLED.load(Ordering::Relaxed)
+                && !AI_SMART_TEMPLATES_APPLIED.load(Ordering::Relaxed)
+            {
+                unsafe { apply_ai_smart_templates_once(pie_for_state) };
             }
             if AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed)
                 && !AI_SMART_PEACE_DEFINES_APPLIED.load(Ordering::Relaxed)
@@ -3390,7 +3490,7 @@ unsafe fn apply_ai_division_cap_once(pie: usize) {
     changed += lower_fp64("WANTED_UNITS_WEIGHT_MANPOWER", OFF_NDEF_WANTED_W_MANPOWER, 20_000);      // 0.30 -> 0.20
     changed += lower_i32("WANTED_UNITS_MAX_WANTED_CAP", OFF_NDEF_WANTED_MAX_CAP, 320);              // 500 -> 320
     changed += lower_i32("REMOVE_OBSOLETE_TEMPLATE_DAYS", OFF_NDEF_RM_OBSOLETE_TMPL_D, 60);         // 180 -> 60
-    changed += lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", OFF_NDEF_CHECK_BEST_TMPL_D, 5);        // 7 -> 5
+    changed += lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", OFF_NDEF_CHECK_BEST_TMPL_D, 2);        // 7 -> 2
 
     log_line(&format!(
         "[hoi4-rust-accel] AI Division Cap active: {}/7 anti-spam/template defines tuned + CalcWantedUnits hook",
@@ -3511,6 +3611,481 @@ unsafe fn apply_ai_anti_waterworld_once(pie: usize) {
 }
 
 // ============================================================================
+// v1.7 Module 24: Year-, Tech- & Industry-Scaled AI Division Templates (Zero Cheats)
+// Hooks PickTargetEntry (0x77f600) — the single funnel used by the AI template
+// designer, production demand, deployment/field upgrade & XP priority — and serves
+// immutable pre-built CAITemplateEntry targets tailored to exact calendar year,
+// factory capacity, and verified unlocked CSubUnits (100% mod-safe, MP-safe).
+// ============================================================================
+unsafe fn lookup_valid_subunit_lin(pie: usize, db: *const u8, name: &[u8], slot_kind: i32) -> (i32, *const u8) {
+    let tok = unsafe { resolve_token_lin(pie, name) };
+    if tok <= 0 || db.is_null() {
+        return (-1, std::ptr::null());
+    }
+    let db_get: SubUnitDbGetFn = unsafe { std::mem::transmute(pie + OFF_SUBUNIT_DB_GET) };
+    let valid_slot: SubUnitValidSlotFn = unsafe { std::mem::transmute(pie + OFF_SUBUNIT_IS_VALID_SLOT) };
+    let sub = unsafe { db_get(db, tok) };
+    if sub.is_null() || unsafe { *sub.add(OFF_SUBUNIT_IS_ACTIVE) } == 0 {
+        return (-1, std::ptr::null());
+    }
+    if unsafe { valid_slot(sub, slot_kind) } == 0 {
+        return (-1, std::ptr::null());
+    }
+    (tok, sub)
+}
+
+unsafe fn build_synth_template_lin(
+    pie: usize,
+    db: *const u8,
+    slot_idx: usize,
+    name: &[u8],
+    reinforce_prio: i32,
+    regs: &[(&[u8], i32)],
+    sups: &[&[u8]],
+    reg_sups: &[&[u8]],
+) -> bool {
+    let mut r_cnt = 0usize;
+    let mut r_pairs = [[0i32; 2]; 8];
+    for &(rname, count) in regs {
+        if r_cnt >= 8 {
+            break;
+        }
+        let (tok, _) = unsafe { lookup_valid_subunit_lin(pie, db, rname, 0) };
+        if tok <= 0 {
+            return false; // Required line battalion missing in this mod -> disable this tier cleanly
+        }
+        r_pairs[r_cnt] = [tok, count];
+        r_cnt += 1;
+    }
+    if r_cnt == 0 {
+        return false;
+    }
+
+    let mut s_cnt = 0usize;
+    let mut s_pairs = [[0i32; 2]; 8];
+    for &sname in sups {
+        if s_cnt >= 5 {
+            break;
+        }
+        let (tok, _) = unsafe { lookup_valid_subunit_lin(pie, db, sname, 1) };
+        if tok > 0 {
+            s_pairs[s_cnt] = [tok, 1];
+            s_cnt += 1;
+        }
+    }
+
+    let mut rs_cnt = 0usize;
+    let mut rs_pairs = [[0i32; 2]; 8];
+    for &rsname in reg_sups {
+        if rs_cnt >= 4 {
+            break;
+        }
+        let (tok, _) = unsafe { lookup_valid_subunit_lin(pie, db, rsname, 2) };
+        if tok > 0 {
+            rs_pairs[rs_cnt] = [tok, 1];
+            rs_cnt += 1;
+        }
+    }
+
+    let op_new: OpNewFn = unsafe { std::mem::transmute(pie + OFF_OP_NEW_PLT) };
+    let ctor: CaiTplCtorFn = unsafe { std::mem::transmute(pie + OFF_CAITPL_CTOR) };
+    let mem = unsafe { op_new(CAITPL_SIZE) };
+    if mem.is_null() {
+        return false;
+    }
+    unsafe { std::ptr::write_bytes(mem, 0, CAITPL_SIZE) };
+
+    let mut cs = LinCString {
+        ptr: std::ptr::null(),
+        len: name.len().min(15),
+        sso: [0u8; 16],
+        hash: 0,
+        _pad: 0,
+    };
+    cs.sso[..cs.len].copy_from_slice(&name[..cs.len]);
+    cs.ptr = cs.sso.as_ptr();
+    unsafe { ctor(mem, &cs, slot_idx as i32) };
+
+    unsafe {
+        let pairs_base = std::ptr::addr_of_mut!(STPL_PAIRS);
+        (*pairs_base)[slot_idx][0] = r_pairs;
+        (*pairs_base)[slot_idx][1] = s_pairs;
+        (*pairs_base)[slot_idx][2] = rs_pairs;
+
+        // Wire immutable read-only CVector<(i32, i32)> fields (+0x48 reg, +0x60 sup, +0x78 regsup)
+        let r_ptr = (*pairs_base)[slot_idx][0].as_ptr();
+        *(mem.add(0x48) as *mut *const [i32; 2]) = r_ptr;
+        *(mem.add(0x50) as *mut i32) = r_cnt as i32;
+        *(mem.add(0x54) as *mut i32) = r_cnt as i32;
+
+        if s_cnt > 0 {
+            let s_ptr = (*pairs_base)[slot_idx][1].as_ptr();
+            *(mem.add(0x60) as *mut *const [i32; 2]) = s_ptr;
+            *(mem.add(0x68) as *mut i32) = s_cnt as i32;
+            *(mem.add(0x6c) as *mut i32) = s_cnt as i32;
+        }
+        if rs_cnt > 0 {
+            let rs_ptr = (*pairs_base)[slot_idx][2].as_ptr();
+            *(mem.add(0x78) as *mut *const [i32; 2]) = rs_ptr;
+            *(mem.add(0x80) as *mut i32) = rs_cnt as i32;
+            *(mem.add(0x84) as *mut i32) = rs_cnt as i32;
+        }
+
+        *(mem.add(0x90) as *mut i32) = reinforce_prio;
+        *(mem.add(0x94) as *mut i32) = -1; // preserve country's own icon
+        *(mem.add(0x98) as *mut usize) = 0; // preserve country's historical division names group
+        *mem.add(0xa0) = 0; // no replace_with chain; year/tech selector switches automatically
+    }
+
+    STPL_PTRS[slot_idx].store(mem as usize, Ordering::Release);
+    true
+}
+
+unsafe fn apply_ai_smart_templates_once(pie: usize) {
+    let db = unsafe { *((pie + OFF_SUBUNIT_DB_PTR) as *const *const u8) };
+    if db.is_null() || unsafe { *(db.add(0x4c) as *const i32) } <= 1 {
+        return; // Wait until CSubUnitDatabase finishes loading
+    }
+    if AI_SMART_TEMPLATES_APPLIED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut def_changed = 0usize;
+    def_changed += unsafe { ndef_lower_i32(pie, "AI_UPDATE_ROLES_FREQUENCY_HOURS", OFF_NDEF_UPDATE_ROLES_HRS, 24) };
+    def_changed += unsafe { ndef_lower_fp64(pie, "DESIRE_USE_XP_TO_UNLOCK_ARMY_SPIRIT", OFF_NDEF_XP_ARMY_SPIRIT, 20_000) };
+
+    if !unsafe { verify_sig(pie + OFF_CAITPL_CTOR, &SIG_CAITPL_CTOR) }
+        || !unsafe { verify_sig(pie + OFF_SUBUNIT_IS_UNLOCKED, &SIG_SUBUNIT_IS_UNLOCKED) }
+    {
+        log_line(&format!(
+            "[hoi4-rust-accel] AI Smart Templates: ctor/unlock sig mismatch (defines_tuned={}/2)",
+            def_changed
+        ));
+        return;
+    }
+
+    TOK_STPL_ROLE_INF.store(unsafe { resolve_token_lin(pie, b"infantry") }, Ordering::Release);
+    TOK_STPL_ROLE_ARM.store(unsafe { resolve_token_lin(pie, b"armor") }, Ordering::Release);
+    TOK_STPL_ROLE_MOT.store(unsafe { resolve_token_lin(pie, b"motorized") }, Ordering::Release);
+    TOK_STPL_ROLE_MOBILE.store(unsafe { resolve_token_lin(pie, b"mobile") }, Ordering::Release);
+    TOK_STPL_ROLE_MECH.store(unsafe { resolve_token_lin(pie, b"mechanized") }, Ordering::Release);
+    TOK_STPL_ROLE_MECH_ASSAULT.store(unsafe { resolve_token_lin(pie, b"mechanized_assault") }, Ordering::Release);
+    TOK_STPL_ROLE_MTN.store(unsafe { resolve_token_lin(pie, b"mountaineers") }, Ordering::Release);
+    TOK_STPL_ROLE_MAR.store(unsafe { resolve_token_lin(pie, b"marines") }, Ordering::Release);
+    TOK_STPL_ROLE_GAR.store(unsafe { resolve_token_lin(pie, b"garrison") }, Ordering::Release);
+
+    let (t_inf, _) = unsafe { lookup_valid_subunit_lin(pie, db, b"infantry", 0) };
+    let (_, p_art) = unsafe { lookup_valid_subunit_lin(pie, db, b"artillery_brigade", 0) };
+    let (_, p_at) = unsafe { lookup_valid_subunit_lin(pie, db, b"anti_tank_brigade", 0) };
+    let (t_lt, p_lt) = unsafe { lookup_valid_subunit_lin(pie, db, b"light_armor", 0) };
+    let (t_med, p_med) = unsafe { lookup_valid_subunit_lin(pie, db, b"medium_armor", 0) };
+    let (t_hvy, _) = unsafe { lookup_valid_subunit_lin(pie, db, b"heavy_armor", 0) };
+    let (t_mod, p_mod) = unsafe { lookup_valid_subunit_lin(pie, db, b"modern_armor", 0) };
+    let (t_mot, p_mot) = unsafe { lookup_valid_subunit_lin(pie, db, b"motorized", 0) };
+    let (t_mech, p_mech) = unsafe { lookup_valid_subunit_lin(pie, db, b"mechanized", 0) };
+    let (_, p_mart) = unsafe { lookup_valid_subunit_lin(pie, db, b"mot_artillery_brigade", 0) };
+    let (t_mtn, p_mtn) = unsafe { lookup_valid_subunit_lin(pie, db, b"mountaineers", 0) };
+    let (t_mar, p_mar) = unsafe { lookup_valid_subunit_lin(pie, db, b"marine", 0) };
+
+    TOK_SUB_INF.store(t_inf, Ordering::Release);
+    TOK_SUB_LIGHT_ARM.store(t_lt, Ordering::Release);
+    TOK_SUB_MED_ARM.store(t_med, Ordering::Release);
+    TOK_SUB_HEAVY_ARM.store(t_hvy, Ordering::Release);
+    TOK_SUB_MOD_ARM.store(t_mod, Ordering::Release);
+    TOK_SUB_MOT.store(t_mot, Ordering::Release);
+    TOK_SUB_MECH.store(t_mech, Ordering::Release);
+    TOK_SUB_MTN.store(t_mtn, Ordering::Release);
+    TOK_SUB_MAR.store(t_mar, Ordering::Release);
+
+    SUB_PTR_ART_BRIG.store(p_art as usize, Ordering::Release);
+    SUB_PTR_AT_BRIG.store(p_at as usize, Ordering::Release);
+    SUB_PTR_LIGHT_ARM.store(p_lt as usize, Ordering::Release);
+    SUB_PTR_MED_ARM.store(p_med as usize, Ordering::Release);
+    SUB_PTR_MOD_ARM.store(p_mod as usize, Ordering::Release);
+    SUB_PTR_MOT.store(p_mot as usize, Ordering::Release);
+    SUB_PTR_MECH.store(p_mech as usize, Ordering::Release);
+    SUB_PTR_MOT_ART.store(p_mart as usize, Ordering::Release);
+    SUB_PTR_MTN.store(p_mtn as usize, Ordering::Release);
+    SUB_PTR_MAR.store(p_mar as usize, Ordering::Release);
+
+    let sup_inf_full: &[&[u8]] = &[b"engineer", b"artillery", b"anti_air", b"anti_tank", b"logistics_company"];
+    let rsup_inf_full: &[&[u8]] = &[b"anti_air_battery", b"anti_tank_battery", b"fire_support"];
+    let sup_arm_early: &[&[u8]] = &[b"engineer", b"logistics_company", b"artillery", b"anti_air", b"mot_recon"];
+    let sup_arm_late: &[&[u8]] = &[b"engineer", b"logistics_company", b"anti_air", b"maintenance_company", b"signal_company"];
+    let rsup_mob: &[&[u8]] = &[b"anti_air_battery", b"mot_fire_support"];
+    let sup_spec: &[&[u8]] = &[b"engineer", b"artillery", b"anti_air", b"logistics_company", b"recon"];
+    let rsup_spec: &[&[u8]] = &[b"anti_air_battery", b"fire_support"];
+
+    let mut built = 0usize;
+    unsafe {
+        if build_synth_template_lin(pie, db, STPL_INF_MINOR, b"acc_inf_min", 1, &[(b"infantry", 9)], &[b"engineer", b"artillery", b"anti_air"], &[b"anti_air_battery"]) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_INF_36, b"acc_inf_36", 1, &[(b"infantry", 9)], &[b"engineer", b"artillery", b"anti_air", b"recon"], &[b"fire_support"]) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_INF_39, b"acc_inf_39", 1, &[(b"infantry", 9), (b"artillery_brigade", 1)], sup_inf_full, rsup_inf_full) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_INF_41, b"acc_inf_41", 1, &[(b"infantry", 9), (b"artillery_brigade", 2)], sup_inf_full, rsup_inf_full) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_INF_43, b"acc_inf_43", 1, &[(b"infantry", 9), (b"artillery_brigade", 2), (b"anti_tank_brigade", 1)], sup_inf_full, rsup_inf_full) { built += 1; }
+
+        if build_synth_template_lin(pie, db, STPL_ARM_LIGHT, b"acc_arm_lt", 2, &[(b"light_armor", 5), (b"motorized", 5)], sup_arm_early, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_ARM_MED39, b"acc_arm_m39", 2, &[(b"medium_armor", 7), (b"motorized", 8)], sup_arm_early, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_ARM_MED41, b"acc_arm_m41", 2, &[(b"medium_armor", 9), (b"motorized", 8)], sup_arm_late, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_ARM_MECH42, b"acc_arm_mch", 2, &[(b"medium_armor", 9), (b"mechanized", 9)], sup_arm_late, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_ARM_MOD45, b"acc_arm_mod", 2, &[(b"modern_armor", 9), (b"mechanized", 9)], sup_arm_late, rsup_mob) { built += 1; }
+
+        if build_synth_template_lin(pie, db, STPL_MOT_BASIC, b"acc_mot_bas", 1, &[(b"motorized", 10)], sup_arm_early, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MOT_39, b"acc_mot_39", 1, &[(b"motorized", 9), (b"mot_artillery_brigade", 2)], sup_arm_early, rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MECH_BASIC, b"acc_mch_bas", 1, &[(b"mechanized", 12)], &[b"engineer", b"artillery", b"anti_air", b"logistics_company", b"signal_company"], rsup_mob) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MECH_42, b"acc_mch_42", 1, &[(b"mechanized", 12), (b"mot_artillery_brigade", 2)], &[b"engineer", b"artillery", b"anti_air", b"logistics_company", b"signal_company"], rsup_mob) { built += 1; }
+
+        if build_synth_template_lin(pie, db, STPL_MTN_18, b"acc_mtn_18", 2, &[(b"mountaineers", 9)], sup_spec, rsup_spec) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MTN_25, b"acc_mtn_25", 2, &[(b"mountaineers", 8), (b"artillery_brigade", 3)], sup_spec, rsup_spec) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MAR_18, b"acc_mar_18", 2, &[(b"marine", 9)], sup_spec, rsup_spec) { built += 1; }
+        if build_synth_template_lin(pie, db, STPL_MAR_30, b"acc_mar_30", 2, &[(b"marine", 12), (b"artillery_brigade", 2)], sup_spec, rsup_spec) { built += 1; }
+
+        if build_synth_template_lin(pie, db, STPL_GAR_12, b"acc_gar_12", 0, &[(b"infantry", 6)], &[b"engineer", b"artillery"], &[]) { built += 1; }
+    }
+
+    if built > 0 {
+        SMART_TEMPLATES_READY.store(true, Ordering::Release);
+    }
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Smart Templates active: {}/{} year/tech/industry meta templates built + {}/2 XP/role defines tuned",
+        built, STPL_COUNT, def_changed
+    ));
+}
+
+#[inline(always)]
+unsafe fn orig_entry_has_any_reg(entry: *const u8, allowed: &[i32]) -> bool {
+    let len = unsafe { *(entry.add(0x54) as *const i32) };
+    let data = unsafe { *(entry.add(0x48) as *const *const [i32; 2]) };
+    if data.is_null() || len <= 0 || len > 32 {
+        return false;
+    }
+    for i in 0..(len as usize) {
+        let tok = unsafe { (*data.add(i))[0] };
+        if tok > 0 && allowed.contains(&tok) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+unsafe fn is_sub_unlocked_lin(pie: usize, sub_atomic: &AtomicUsize, tag: *const u32) -> bool {
+    let sub = sub_atomic.load(Ordering::Relaxed) as *const u8;
+    if sub.is_null() {
+        return false;
+    }
+    let check: SubUnitUnlockedFn = unsafe { std::mem::transmute(pie + OFF_SUBUNIT_IS_UNLOCKED) };
+    unsafe { check(sub, tag) != 0 }
+}
+
+unsafe extern "C" fn hook_pick_target_entry(
+    designer: *mut u8,
+    role_entry: *const u8,
+    country_templates: *const u8,
+    flags: *const u8,
+) -> *mut u8 {
+    let orig: PickTargetEntryFn =
+        unsafe { std::mem::transmute(ORIG_PICK_TARGET_ENTRY.load(Ordering::Relaxed)) };
+    let orig_entry = unsafe { orig(designer, role_entry, country_templates, flags) };
+    if orig_entry.is_null()
+        || designer.is_null()
+        || role_entry.is_null()
+        || !SMART_TEMPLATES_READY.load(Ordering::Acquire)
+    {
+        return orig_entry;
+    }
+    let pie = PIE_BASE.load(Ordering::Relaxed);
+    if pie == 0 {
+        return orig_entry;
+    }
+
+    let owner = unsafe { *(designer.add(0x08) as *const *mut u8) };
+    if owner.is_null() {
+        return orig_entry;
+    }
+    let owner_vt = unsafe { *(owner as *const *const usize) };
+    if owner_vt.is_null() {
+        return orig_entry;
+    }
+    let get_base_ai: BaseAiResolveFn = unsafe { std::mem::transmute(*owner_vt.add(0x10 / 8)) };
+    let base_ai = unsafe { get_base_ai(owner) };
+    if base_ai.is_null() {
+        return orig_entry;
+    }
+    let get_tag: BaseAiGetTagFn = unsafe { std::mem::transmute(pie + OFF_BASE_AI_GET_TAG) };
+    let tag = unsafe { get_tag(base_ai) };
+    if tag.is_null() || unsafe { *tag } == 0 {
+        return orig_entry;
+    }
+    let get_country: BaseAiResolveFn = unsafe { std::mem::transmute(pie + OFF_BASE_AI_GET_COUNTRY) };
+    let country = unsafe { get_country(base_ai) };
+    if country.is_null() {
+        return orig_entry;
+    }
+    let has_human: CountryHasHumanFn =
+        unsafe { std::mem::transmute(pie + OFF_COUNTRY_HAS_HUMAN) };
+    if unsafe { has_human(country) } != 0 {
+        return orig_entry;
+    }
+
+    let gs = unsafe { *((pie + OFF_GAMESTATE_PTR) as *const *const u8) };
+    if gs.is_null() {
+        return orig_entry;
+    }
+    let raw_date = unsafe { *(gs.add(OFF_GS_CDATE_HOURS) as *const i32) };
+    let year = (raw_date.wrapping_sub(0x029c55c0) as u32) / 8760;
+    if !(1930..=1960).contains(&year) {
+        return orig_entry;
+    }
+
+    let constr = unsafe { *(country.add(OFF_COUNTRY_CONSTR_PTR) as *const *const u8) };
+    if constr.is_null() {
+        return orig_entry;
+    }
+    let raw_fac = unsafe { *(constr.add(0x2d0) as *const i64) };
+    if !(0..=500_000_000).contains(&raw_fac) {
+        return orig_entry;
+    }
+    let total_fac = (raw_fac / 100_000) as i32;
+
+    let role_tok = unsafe { *(role_entry.add(0x3c) as *const i32) };
+    let tier: Option<usize> = if role_tok == TOK_STPL_ROLE_INF.load(Ordering::Relaxed) {
+        let t_inf = TOK_SUB_INF.load(Ordering::Relaxed);
+        if t_inf > 0 && unsafe { orig_entry_has_any_reg(orig_entry, &[t_inf]) } {
+            let has_art = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_ART_BRIG, tag) };
+            let has_at = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_AT_BRIG, tag) };
+            if total_fac < 12 {
+                Some(STPL_INF_MINOR)
+            } else if year < 1939 || !has_art {
+                Some(STPL_INF_36)
+            } else if year >= 1943 && total_fac >= 70 && has_at {
+                Some(STPL_INF_43)
+            } else if (year >= 1941 && total_fac >= 30) || (year >= 1943 && total_fac >= 25) {
+                Some(STPL_INF_41)
+            } else {
+                Some(STPL_INF_39)
+            }
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_ARM.load(Ordering::Relaxed) {
+        let allowed = [
+            TOK_SUB_LIGHT_ARM.load(Ordering::Relaxed),
+            TOK_SUB_MED_ARM.load(Ordering::Relaxed),
+            TOK_SUB_HEAVY_ARM.load(Ordering::Relaxed),
+            TOK_SUB_MOD_ARM.load(Ordering::Relaxed),
+        ];
+        if unsafe { orig_entry_has_any_reg(orig_entry, &allowed) } {
+            let has_mod = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOD_ARM, tag) };
+            let has_med = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MED_ARM, tag) };
+            let has_lt = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_LIGHT_ARM, tag) };
+            let has_mot = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOT, tag) };
+            let has_mech = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MECH, tag) };
+            if has_mod && has_mech {
+                Some(STPL_ARM_MOD45)
+            } else if has_med && has_mech && year >= 1941 && total_fac >= 45 {
+                Some(STPL_ARM_MECH42)
+            } else if has_med && has_mot && year >= 1941 && total_fac >= 45 {
+                Some(STPL_ARM_MED41)
+            } else if has_med && has_mot {
+                Some(STPL_ARM_MED39)
+            } else if has_lt && has_mot {
+                Some(STPL_ARM_LIGHT)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_MOT.load(Ordering::Relaxed)
+        || role_tok == TOK_STPL_ROLE_MOBILE.load(Ordering::Relaxed)
+    {
+        let allowed = [
+            TOK_SUB_MOT.load(Ordering::Relaxed),
+            TOK_SUB_MECH.load(Ordering::Relaxed),
+        ];
+        if unsafe { orig_entry_has_any_reg(orig_entry, &allowed) } {
+            let has_mech = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MECH, tag) };
+            let has_mot = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOT, tag) };
+            let has_mart = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOT_ART, tag) };
+            if has_mech && year >= 1942 && total_fac >= 40 {
+                Some(if has_mart { STPL_MECH_42 } else { STPL_MECH_BASIC })
+            } else if has_mot {
+                Some(if year >= 1939 && total_fac >= 20 && has_mart { STPL_MOT_39 } else { STPL_MOT_BASIC })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_MECH.load(Ordering::Relaxed)
+        || role_tok == TOK_STPL_ROLE_MECH_ASSAULT.load(Ordering::Relaxed)
+    {
+        let allowed = [
+            TOK_SUB_MECH.load(Ordering::Relaxed),
+            TOK_SUB_MOT.load(Ordering::Relaxed),
+        ];
+        if unsafe { orig_entry_has_any_reg(orig_entry, &allowed) } {
+            let has_mech = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MECH, tag) };
+            let has_mot = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOT, tag) };
+            let has_mart = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MOT_ART, tag) };
+            if has_mech {
+                Some(if total_fac >= 30 && has_mart { STPL_MECH_42 } else { STPL_MECH_BASIC })
+            } else if has_mot && year >= 1939 && total_fac >= 20 && has_mart {
+                Some(STPL_MOT_39)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_MTN.load(Ordering::Relaxed) {
+        let t_mtn = TOK_SUB_MTN.load(Ordering::Relaxed);
+        if t_mtn > 0
+            && unsafe { orig_entry_has_any_reg(orig_entry, &[t_mtn]) }
+            && unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MTN, tag) }
+        {
+            let has_art = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_ART_BRIG, tag) };
+            Some(if year >= 1939 && total_fac >= 25 && has_art { STPL_MTN_25 } else { STPL_MTN_18 })
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_MAR.load(Ordering::Relaxed) {
+        let t_mar = TOK_SUB_MAR.load(Ordering::Relaxed);
+        if t_mar > 0
+            && unsafe { orig_entry_has_any_reg(orig_entry, &[t_mar]) }
+            && unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_MAR, tag) }
+        {
+            let has_art = unsafe { is_sub_unlocked_lin(pie, &SUB_PTR_ART_BRIG, tag) };
+            Some(if year >= 1940 && total_fac >= 30 && has_art { STPL_MAR_30 } else { STPL_MAR_18 })
+        } else {
+            None
+        }
+    } else if role_tok == TOK_STPL_ROLE_GAR.load(Ordering::Relaxed) {
+        let t_inf = TOK_SUB_INF.load(Ordering::Relaxed);
+        if t_inf > 0 && unsafe { orig_entry_has_any_reg(orig_entry, &[t_inf]) } {
+            Some(STPL_GAR_12)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(idx) = tier {
+        let synth = STPL_PTRS[idx].load(Ordering::Relaxed);
+        if synth != 0 {
+            AI_SMART_TEMPLATES_SERVED.fetch_add(1, Ordering::Relaxed);
+            return synth as *mut u8;
+        }
+    }
+    orig_entry
+}
+
+// ============================================================================
 // v1.3 Module 16: Smart Armored & Mechanized AI (Zero Cheats, Industrial-Scaled)
 // 1. Tunes 9 NDefines::NAI tank template/upgrade/XP weights so AI actually designs,
 //    upgrades, and deploys modern armor instead of spamming 1945 pure infantry.
@@ -3560,13 +4135,13 @@ unsafe fn apply_ai_smart_armor_once(pie: usize) {
     };
 
     changed += raise_i32("UPGRADES_DEFICIT_LIMIT_DAYS", OFF_NDEF_UPG_DEFICIT_DAYS, 210);
-    changed += raise_fp64("UPGRADE_PERCENTAGE_OF_FORCES", OFF_NDEF_UPG_PCT_FORCES, 35_000);
-    changed += lower_i32("UPGRADE_DIVISION_RELUCTANCE", OFF_NDEF_UPG_DIV_RELUCT, 4);
+    changed += raise_fp64("UPGRADE_PERCENTAGE_OF_FORCES", OFF_NDEF_UPG_PCT_FORCES, 50_000);
+    changed += lower_i32("UPGRADE_DIVISION_RELUCTANCE", OFF_NDEF_UPG_DIV_RELUCT, 2);
     changed += lower_i32("DEFAULT_MODULE_VARIANT_CREATION_XP_CUTOFF_LAND", OFF_NDEF_VAR_XP_MOD_LAND, 20);
     changed += lower_i32("DEFAULT_LEGACY_VARIANT_CREATION_XP_CUTOFF_LAND", OFF_NDEF_VAR_XP_LEG_LAND, 20);
     changed += lower_i32("VARIANT_CREATION_XP_RESERVE_LAND", OFF_NDEF_VAR_XP_RES_LAND, 30);
     changed += raise_fp64("DESIRE_USE_XP_TO_UPGRADE_LAND_EQUIPMENT", OFF_NDEF_XP_UPG_LAND_EQ, 200_000);
-    changed += raise_fp64("DESIRE_USE_XP_TO_UPDATE_LAND_TEMPLATE", OFF_NDEF_XP_UPD_LAND_TMPL, 250_000);
+    changed += raise_fp64("DESIRE_USE_XP_TO_UPDATE_LAND_TEMPLATE", OFF_NDEF_XP_UPD_LAND_TMPL, 400_000);
     changed += raise_fp64("ASSIGN_TANKS_TO_WAR_FRONT", OFF_NDEF_ASSIGN_TANKS_WAR, 1_000_000);
 
     log_line(&format!(
@@ -4843,7 +5418,7 @@ fn emit_report(measured_hours: u64) {
     zones.sort_by(|a, b| b.2.cmp(&a.2));
 
     let mut out = String::new();
-    out.push_str("\n================ HOI4 RUST ACCEL v1.6.0 REPORT ================\n");
+    out.push_str("\n================ HOI4 RUST ACCEL v1.7.0 REPORT ================\n");
     out.push_str(&format!(
         "Measured Hours : {} ({:.2} game days)\n",
         measured_hours,
@@ -4862,7 +5437,7 @@ fn emit_report(measured_hours: u64) {
     let tf_fps = if tf_ns > 0 { 1_000_000_000 / tf_ns } else { 0 };
     let sf_fps = SMOOTH_FPS.load(Ordering::Relaxed);
     out.push_str(&format!(
-        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_air={} ai_smart_economy={} ai_division_cap={} ai_anti_waterworld={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
+        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_air={} ai_smart_economy={} ai_division_cap={} ai_anti_waterworld={} ai_smart_templates={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
         tf_fps,
         sf_fps,
         FAST_ALLOC_ENABLED.load(Ordering::Relaxed),
@@ -4878,6 +5453,7 @@ fn emit_report(measured_hours: u64) {
         AI_SMART_ECONOMY_ENABLED.load(Ordering::Relaxed),
         AI_DIVISION_CAP_ENABLED.load(Ordering::Relaxed),
         AI_ANTI_WATERWORLD_ENABLED.load(Ordering::Relaxed),
+        AI_SMART_TEMPLATES_ENABLED.load(Ordering::Relaxed),
         AI_SMART_ARMOR_ENABLED.load(Ordering::Relaxed),
         AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed),
         AI_THROTTLE_MINORS_ENABLED.load(Ordering::Relaxed),
@@ -5038,6 +5614,14 @@ fn emit_report(measured_hours: u64) {
         out.push_str(&format!(
             "AntiWaterworld : Convoy defense, sea-zone avoidance & garrison/expeditionary hygiene active (applied={})\n",
             AI_ANTI_WATERWORLD_APPLIED.load(Ordering::Relaxed)
+        ));
+    }
+    if AI_SMART_TEMPLATES_ENABLED.load(Ordering::Relaxed) {
+        out.push_str(&format!(
+            "SmartTemplates : {} year/tech/industry meta template targets served (ready={}, defines_applied={})\n",
+            AI_SMART_TEMPLATES_SERVED.load(Ordering::Relaxed),
+            SMART_TEMPLATES_READY.load(Ordering::Relaxed),
+            AI_SMART_TEMPLATES_APPLIED.load(Ordering::Relaxed)
         ));
     }
     out.push_str(&format!(
@@ -5462,7 +6046,7 @@ unsafe extern "C" fn hoi4_accel_init() {
         });
 
     log_line(&format!(
-        "[hoi4-rust-accel v1.6.0] Attached to hoi4 (pid={}, pie_base={:#x}, preset={}, text={:#x}..{:#x})",
+        "[hoi4-rust-accel v1.7.0] Attached to hoi4 (pid={}, pie_base={:#x}, preset={}, text={:#x}..{:#x})",
         std::process::id(),
         base,
         preset,
@@ -5545,6 +6129,27 @@ unsafe extern "C" fn hoi4_accel_init() {
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_ANTI_WATERWORLD", "ai_anti_waterworld", def_core);
     if want_ai_anti_waterworld {
         AI_ANTI_WATERWORLD_ENABLED.store(true, Ordering::Release);
+    }
+    let want_ai_smart_templates =
+        !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_TEMPLATES", "ai_smart_templates", def_core);
+    if want_ai_smart_templates {
+        AI_SMART_TEMPLATES_ENABLED.store(true, Ordering::Release);
+        if let Some(tramp_tpl) = unsafe {
+            install_trampoline_hook(
+                base + OFF_PICK_TARGET_ENTRY,
+                &SIG_PICK_TARGET_ENTRY,
+                hook_pick_target_entry as *const () as usize,
+            )
+        } {
+            ORIG_PICK_TARGET_ENTRY.store(tramp_tpl, Ordering::Release);
+            eprintln!(
+                "[hoi4-rust-accel] Enabled AiSmartTemplates (PickTargetEntry @ 0x77f600 + 19 year/tech/industry meta templates)"
+            );
+        } else {
+            eprintln!(
+                "[hoi4-rust-accel] AiSmartTemplates: PickTargetEntry sig mismatch, keeping XP/role defines active"
+            );
+        }
     }
     let mut want_ai_smart_airbase =
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_AIRBASE", "ai_smart_airbase", def_core);
@@ -5662,6 +6267,7 @@ unsafe extern "C" fn hoi4_accel_init() {
         || want_ai_smart_economy
         || want_ai_division_cap
         || want_ai_anti_waterworld
+        || want_ai_smart_templates
         || want_ai_smart_armor
         || want_ai_smart_peace;
     if need_session_hook {
@@ -6128,12 +6734,12 @@ unsafe extern "C" fn hoi4_accel_fini() {
         let act_s = ACTIVE_SIM_NS.load(Ordering::Relaxed) as f64 / 1e9;
         let days = LAST_HB_DAYS_TOTAL.load(Ordering::Relaxed);
         let summary = format!(
-            "\n================ HOI4 RUST ACCEL v1.6.0 SESSION SUMMARY ================\n\
+            "\n================ HOI4 RUST ACCEL v1.7.0 SESSION SUMMARY ================\n\
              Wall Time      : {:.1} s | Frames: {} | Unpaused FPS: {:.1}\n\
              NDefResolver   : {} scanned | {} auto-resolved | {} fallback\n\
              CaptureEmpty   : {} captured ({} Hub/Port/VP priority)\n\
              SmartSupply    : {} wartime land supply_node hubs queued\n\
-             SmartAirbase   : {} air_base boosts | SmartArmor: {} boosts | DivisionCap: {} clamps | SmartPeace: {} adjusts\n\
+             SmartAirbase   : {} air_base boosts | SmartArmor: {} boosts | DivisionCap: {} clamps | SmartTemplates: {} | SmartPeace: {} adjusts\n\
              MinorAIThrot   : {} skipped / {} executed | QuietLog: {} spam suppressed | FastSave v2: {} fsyncs / {} zlib\n\
              Tracked 30d    : {} full game days logged (set profile=1 in hoi4_accel.ini for full zone+SIGPROF breakdown)\n\
              ========================================================================\n",
@@ -6149,6 +6755,7 @@ unsafe extern "C" fn hoi4_accel_fini() {
             AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
             AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
             AI_DIV_CAP_CLAMPS.load(Ordering::Relaxed),
+            AI_SMART_TEMPLATES_SERVED.load(Ordering::Relaxed),
             PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
             MINOR_AI_SKIPPED.load(Ordering::Relaxed),
             MINOR_AI_EXECUTED.load(Ordering::Relaxed),
