@@ -1,4 +1,4 @@
-//! hoi4-rust-accel v1.5.0: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.x)
+//! hoi4-rust-accel v1.6.0: Native Rust Engine & AI Accelerator for Hearts of Iron IV (Linux x86_64 v1.20.x)
 //!
 //! Features (non-destructive LD_PRELOAD, configurable via `hoi4_accel.ini` or `HOI4_ACCEL_*` env vars):
 //!   1. fast_sched / HOI4_ACCEL_FAST_SCHED=1       : Lock-free zero-bounce Rust worker scheduler (PopTaskOrWait @ 0x3666d70).
@@ -22,11 +22,13 @@
 //!  19. ai_smart_peace / HOI4_ACCEL_AI_SMART_PEACE=1 : Anti-bordergore peace conference scoring (CPeaceWinnerAi::CalcStateActionScore @ 0xeafef0).
 //!  20. ai_smart_air / HOI4_ACCEL_AI_SMART_AIR=1   : Fighter/CAS concentration on active ground combats, faster air realloc & BBA air designer XP discipline (12 NDefines::NAI).
 //!  21. ai_smart_economy / HOI4_ACCEL_AI_SMART_ECONOMY=1 : Train/truck buffers, faster repairs, fuel discipline, best-MIO pick & anti-ally-flooding (10 NDefines::NAI).
-//!  22. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
-//!  23. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
-//!  24. fast_save / HOI4_ACCEL_FAST_SAVE=1         : Removes blocking synchronous fsync() stalls during saves (0x3672b60).
-//!  25. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
-//!  + Patch-resilient runtime NDefines::NAI .text auto-resolver (all 104 defines) & automatic `hoi4_accel.log` live telemetry.
+//!  22. ai_division_cap / HOI4_ACCEL_AI_DIVISION_CAP=1 : Factory/major/war-scaled native CalcWantedUnits (0x82d5e0) limiter + 7 anti-spam/template-hygiene NDefines::NAI.
+//!  23. ai_anti_waterworld / HOI4_ACCEL_AI_ANTI_WATERWORLD=1 : Curbs ocean troop-shuffling, strengthens convoy defense/sea-zone avoidance & trims bloated garrisons/expeditionaries (17 NDefines::NAI).
+//!  24. ai_throttle_minors / HOI4_ACCEL_AI_THROTTLE_MINORS=1 : Staggered hourly AI fast-skip strictly for peaceful non-major AI minors.
+//!  25. quiet_log / HOI4_ACCEL_QUIET_LOG=1         : Lock-free error.log spam deduplicator v2 (SetLogger @ 0x361bec0, line-number immune).
+//!  26. fast_save / HOI4_ACCEL_FAST_SAVE=1         : FastSave v2 — eliminates blocking fsync() stalls (0x3672b60) & clamps zlib deflateInit2_ (0x359a670) to Z_BEST_SPEED (1).
+//!  27. no_telemetry / HOI4_ACCEL_NO_TELEMETRY=1   : Disables Paradox SDK QueueAndSendTelemetry (0x315d2af) cleanly.
+//!  + Patch-resilient runtime NDefines::NAI .text auto-resolver (all 128 defines) & automatic `hoi4_accel.log` live telemetry.
 
 use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -59,10 +61,11 @@ const OFF_GS_PAUSED: usize = 0x4b8;
 const OFF_SHOULD_RENDER_MIDTICK: usize = 0x20b07a0;
 const OFF_TIMER_GET_SEC: usize = 0x2edf140;
 
-// Error.log spam deduplicator, Fast Save (skip blocking fsync), and Telemetry blocker
+// Error.log spam deduplicator, Fast Save v2 (skip blocking fsync + fast zlib level=1), and Telemetry blocker
 const OFF_SET_LOGGER: usize = 0x361bec0;
 const OFF_G_LOGGER_PTR: usize = 0x4807e10;
 const OFF_FILE_FSYNC: usize = 0x3672b60;
+const OFF_DEFLATE_INIT2: usize = 0x359a670;
 const OFF_TELEMETRY_CALL: usize = 0x315d2af;
 
 // CModifier::GetValue(const CSortedArray* this, uint32_t key) -> i64
@@ -209,6 +212,35 @@ const OFF_NDEF_MIO_ASSIGN_RAND: usize = 0x4595e88;        // i32  (3 -> 1)
 const OFF_NDEF_MOD_EQ_UPG_PASS: usize = 0x4595738;        // i32  (4 -> 8)
 const OFF_NDEF_MAX_SUPPLY_DIV: usize = 0x4593c48;         // fp64 (175_000 -> 200_000)
 const OFF_NDEF_ALLY_ASSIST_PCT: usize = 0x45951f8;        // fp64 (50_000 -> 75_000, verified @ 0x800433)
+
+// v1.6: Industrial-Scaled AI Division Cap (CCountryAI::CalcWantedUnits @ 0x82d5e0 + 7 NDefines::NAI)
+const OFF_CALC_WANTED_UNITS: usize = 0x82d5e0;
+const OFF_NDEF_MIN_SUPPLY_SANITY: usize = 0x4593c38;      // i32  (100 -> 20)
+const OFF_NDEF_WANTED_MP_DIVISOR: usize = 0x4593938;      // i32  (21000 -> 30000)
+const OFF_NDEF_WANTED_W_FACTORIES: usize = 0x4593958;     // fp64 (45_000 -> 55_000)
+const OFF_NDEF_WANTED_W_MANPOWER: usize = 0x4593968;      // fp64 (30_000 -> 20_000)
+const OFF_NDEF_WANTED_MAX_CAP: usize = 0x4593988;         // i32  (500 -> 320)
+const OFF_NDEF_RM_OBSOLETE_TMPL_D: usize = 0x4593ab8;     // i32  (180 -> 60)
+const OFF_NDEF_CHECK_BEST_TMPL_D: usize = 0x4592f98;      // i32  (7 -> 5)
+
+// v1.6: Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene (17 active v1.20.x NDefines::NAI)
+const OFF_NDEF_CONVOY_SAFETY_BUF: usize = 0x4593b58;      // fp64 (130_000 -> 155_000)
+const OFF_NDEF_CONVOY_DEFICIT_MAX: usize = 0x4593b68;     // i32  (150 -> 220)
+const OFF_NDEF_THREAT_SUNK_CONVOY: usize = 0x4593b78;     // i32  (25 -> 45)
+const OFF_NDEF_THREAT_AVOID_REG: usize = 0x4593b88;       // i32  (250 -> 150)
+const OFF_NDEF_THREAT_BLOCK_REG: usize = 0x4593b98;       // i32  (2500 -> 1200)
+const OFF_NDEF_CONVOY_DEF_FUEL: usize = 0x4594fd8;        // fp64 (15_000 -> 25_000)
+const OFF_NDEF_CONVOY_DANGER_MAX: usize = 0x45962a8;      // fp64 (40_000_000 -> 25_000_000)
+const OFF_NDEF_XFER_DANGER_SHIPS: usize = 0x4594828;      // fp64 (5_000_000 -> 9_000_000)
+const OFF_NDEF_NAVAL_XFER_AIR_IMP: usize = 0x4594168;     // fp64 (0 -> 150_000, require_pos=false)
+const OFF_NDEF_EST_CONVOYS_DIV: usize = 0x45934c8;        // i32  (6 -> 9)
+const OFF_NDEF_MAX_DIST_NAVAL_INV: usize = 0x4593c18;     // fp64 (20_000_000 -> 14_000_000)
+const OFF_NDEF_AREA_CAP_MAX: usize = 0x4595c18;           // i32  (100 -> 24)
+const OFF_NDEF_AREA_HOME_MAX: usize = 0x4595c38;          // i32  (10 -> 6)
+const OFF_NDEF_STATE_CTRL_AREA: usize = 0x4593cc8;        // fp64 (40_000 -> 65_000)
+const OFF_NDEF_MAX_UNITS_AREA: usize = 0x4593f98;         // fp64 (75_000 -> 55_000)
+const OFF_NDEF_EXPED_PULL_DAYS: usize = 0x4594ab8;        // i32  (14 -> 30)
+const OFF_NDEF_EXPED_MAX_RATIO: usize = 0x4594a58;        // fp64 (30_000 -> 20_000)
 
 // v1.1: Smart Airbase Expansion (CAIConstruction::GetBuildingQueuePrio + Air Coverage NDefines::NAI)
 const OFF_GET_BLDG_QUEUE_PRIO: usize = 0x74f4d0;
@@ -360,6 +392,14 @@ const SIG_FIX_SUPPLY_BOTTLENECKS: [u8; 17] = [
 ];
 const SIG_EMPTY_TILE_BRANCH: [u8; 12] = [
     0x80, 0xbd, 0x40, 0xff, 0xff, 0xff, 0x00, 0x75, 0xde, 0x49, 0x8b, 0x06,
+];
+const SIG_CALC_WANTED_UNITS: [u8; 20] = [
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81,
+    0xec, 0xd8, 0x00, 0x00, 0x00,
+];
+const SIG_DEFLATE_INIT2: [u8; 16] = [
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x48, 0x8b, 0x44, 0x24,
+    0x40,
 ];
 
 // ============================================================================
@@ -513,6 +553,17 @@ type MoveCmdCtorFn =
     unsafe extern "C" fn(*mut u8, *const u8, i32, u8, i32, u8, u8, u8, u8, u8);
 type CmdCanExecFn = unsafe extern "C" fn(*mut u8, u8) -> u8;
 type CmdDtorFn = unsafe extern "C" fn(*mut u8);
+type CalcWantedUnitsFn = unsafe extern "C" fn(*mut u8, *mut u8) -> i32;
+type DeflateInit2Fn = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const c_char,
+    c_int,
+) -> c_int;
 
 unsafe extern "C" {
     fn mmap(
@@ -753,9 +804,11 @@ static QUIET_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static LOG_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
-// Breakthrough 6 & 7: Fast Save (skip blocking fsync) & Telemetry Blocker
+// Breakthrough 6 & 7: Fast Save v2 (skip blocking fsync + fast zlib level=1) & Telemetry Blocker
 static FAST_SAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 static FSYNC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ORIG_DEFLATE_INIT2: AtomicUsize = AtomicUsize::new(0);
+static ZLIB_FAST_CLAMPS: AtomicU64 = AtomicU64::new(0);
 static NO_TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 
 // Breakthrough 2: Pure Rust Zen-3 Branchless CModifier::GetValue
@@ -815,6 +868,16 @@ static AI_SMART_AIR_APPLIED: AtomicBool = AtomicBool::new(false);
 // v1.5 Module 21: Smart Economy, Logistics Buffers, Fuel Discipline & Anti-Ally-Flooding
 static AI_SMART_ECONOMY_ENABLED: AtomicBool = AtomicBool::new(false);
 static AI_SMART_ECONOMY_APPLIED: AtomicBool = AtomicBool::new(false);
+
+// v1.6 Module 22: Industrial-Scaled AI Division Cap (CalcWantedUnits hook + 7 NDefines::NAI)
+static AI_DIVISION_CAP_ENABLED: AtomicBool = AtomicBool::new(false);
+static AI_DIVISION_CAP_APPLIED: AtomicBool = AtomicBool::new(false);
+static ORIG_CALC_WANTED_UNITS: AtomicUsize = AtomicUsize::new(0);
+static AI_DIV_CAP_CLAMPS: AtomicU64 = AtomicU64::new(0);
+
+// v1.6 Module 23: Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene (17 NDefines::NAI)
+static AI_ANTI_WATERWORLD_ENABLED: AtomicBool = AtomicBool::new(false);
+static AI_ANTI_WATERWORLD_APPLIED: AtomicBool = AtomicBool::new(false);
 
 // v1.5: Dynamic ELF PT_LOAD bounds & Patch-Resilient Runtime NDefines::NAI Auto-Resolver
 static MOD_TEXT_START: AtomicUsize = AtomicUsize::new(0);
@@ -1165,7 +1228,7 @@ unsafe fn maybe_log_live_heartbeat(gs: *const u8, now: u64) {
         0.0
     };
     log_line(&format!(
-        "[hoi4-rust-accel] Live 30d (Y{} D{:03}): {:.1} ms/day ({:.1} FPS) | empty_cap={} (vip={}) | supply_hubs={} | airbase={} | armor={} | peace={} | minor_skip={:.0}%",
+        "[hoi4-rust-accel] Live 30d (Y{} D{:03}): {:.1} ms/day ({:.1} FPS) | empty_cap={} (vip={}) | supply_hubs={} | airbase={} | armor={} | div_cap={} | peace={} | minor_skip={:.0}%",
         year,
         doy,
         ms_day,
@@ -1175,6 +1238,7 @@ unsafe fn maybe_log_live_heartbeat(gs: *const u8, now: u64) {
         AI_SUPPLY_HUBS_QUEUED.load(Ordering::Relaxed),
         AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
         AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
+        AI_DIV_CAP_CLAMPS.load(Ordering::Relaxed),
         PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
         skip_pct,
     ));
@@ -1274,6 +1338,16 @@ unsafe extern "C" fn hook_session_update(app: *mut u8) {
                 && !AI_SMART_ECONOMY_APPLIED.load(Ordering::Relaxed)
             {
                 unsafe { apply_ai_smart_economy_once(pie_for_state) };
+            }
+            if AI_DIVISION_CAP_ENABLED.load(Ordering::Relaxed)
+                && !AI_DIVISION_CAP_APPLIED.load(Ordering::Relaxed)
+            {
+                unsafe { apply_ai_division_cap_once(pie_for_state) };
+            }
+            if AI_ANTI_WATERWORLD_ENABLED.load(Ordering::Relaxed)
+                && !AI_ANTI_WATERWORLD_APPLIED.load(Ordering::Relaxed)
+            {
+                unsafe { apply_ai_anti_waterworld_once(pie_for_state) };
             }
             if AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed)
                 && !AI_SMART_PEACE_DEFINES_APPLIED.load(Ordering::Relaxed)
@@ -1666,11 +1740,43 @@ unsafe extern "C" fn hook_set_logger(new_logger: *mut u8) {
 }
 
 // ============================================================================
-// Breakthrough 6: Fast Save (Skip blocking synchronous fsync @ 0x3672b60)
+// Breakthrough 6: Fast Save v2 (Skip blocking fsync @ 0x3672b60 + zlib level=1 @ 0x359a670)
 // ============================================================================
 unsafe extern "C" fn hook_fast_fsync(_file_obj: *mut u8) -> u8 {
     FSYNC_SKIPPED.fetch_add(1, Ordering::Relaxed);
     1
+}
+
+unsafe extern "C" fn hook_deflate_init2(
+    strm: *mut c_void,
+    level: c_int,
+    method: c_int,
+    window_bits: c_int,
+    mem_level: c_int,
+    strategy: c_int,
+    version: *const c_char,
+    stream_size: c_int,
+) -> c_int {
+    let orig: DeflateInit2Fn =
+        unsafe { std::mem::transmute(ORIG_DEFLATE_INIT2.load(Ordering::Relaxed)) };
+    let fast_level = if level == -1 || level > 1 {
+        ZLIB_FAST_CLAMPS.fetch_add(1, Ordering::Relaxed);
+        1
+    } else {
+        level
+    };
+    unsafe {
+        orig(
+            strm,
+            fast_level,
+            method,
+            window_bits,
+            mem_level,
+            strategy,
+            version,
+            stream_size,
+        )
+    }
 }
 
 // ============================================================================
@@ -3251,6 +3357,160 @@ unsafe fn apply_ai_smart_economy_once(pie: usize) {
 }
 
 // ============================================================================
+// v1.6 Module 22: Industrial-Scaled AI Division Cap (Zero Cheats, Mod-Safe)
+// 1. Tunes 7 anti-spam & template-hygiene NDefines::NAI.
+// 2. Hooks CCountryAI::CalcWantedUnits (0x82d5e0) to clamp runaway AI division
+//    targets strictly by factory capacity, major status, and war state, curing
+//    late-game minor/puppet trash-division lag without nerfing real majors.
+// ============================================================================
+unsafe fn apply_ai_division_cap_once(pie: usize) {
+    if AI_DIVISION_CAP_APPLIED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut changed = 0usize;
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
+    };
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
+    };
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
+    };
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
+    };
+
+    changed += lower_i32("MIN_SUPPLY_USE_SANITY_CAP", OFF_NDEF_MIN_SUPPLY_SANITY, 20);              // 100 -> 20
+    changed += raise_i32("WANTED_UNITS_MANPOWER_DIVISOR", OFF_NDEF_WANTED_MP_DIVISOR, 30_000);      // 21000 -> 30000
+    changed += raise_fp64("WANTED_UNITS_WEIGHT_FACTORIES", OFF_NDEF_WANTED_W_FACTORIES, 55_000);    // 0.45 -> 0.55
+    changed += lower_fp64("WANTED_UNITS_WEIGHT_MANPOWER", OFF_NDEF_WANTED_W_MANPOWER, 20_000);      // 0.30 -> 0.20
+    changed += lower_i32("WANTED_UNITS_MAX_WANTED_CAP", OFF_NDEF_WANTED_MAX_CAP, 320);              // 500 -> 320
+    changed += lower_i32("REMOVE_OBSOLETE_TEMPLATE_DAYS", OFF_NDEF_RM_OBSOLETE_TMPL_D, 60);         // 180 -> 60
+    changed += lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", OFF_NDEF_CHECK_BEST_TMPL_D, 5);        // 7 -> 5
+
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Division Cap active: {}/7 anti-spam/template defines tuned + CalcWantedUnits hook",
+        changed
+    ));
+}
+
+unsafe extern "C" fn hook_calc_wanted_units(ai_ptr: *mut u8, out_debug: *mut u8) -> i32 {
+    let orig: CalcWantedUnitsFn =
+        unsafe { std::mem::transmute(ORIG_CALC_WANTED_UNITS.load(Ordering::Relaxed)) };
+    let wanted = unsafe { orig(ai_ptr, out_debug) };
+    let pie = PIE_BASE.load(Ordering::Relaxed);
+    if wanted <= 8 || ai_ptr.is_null() || pie == 0 {
+        return wanted;
+    }
+
+    let country = unsafe { get_country_from_ai(ai_ptr) };
+    if country.is_null() {
+        return wanted;
+    }
+    let has_human: CountryHasHumanFn =
+        unsafe { std::mem::transmute(pie + OFF_COUNTRY_HAS_HUMAN) };
+    if unsafe { has_human(country) } != 0 {
+        return wanted;
+    }
+
+    let constr = unsafe { *(country.add(OFF_COUNTRY_CONSTR_PTR) as *const *const u8) };
+    if constr.is_null() {
+        return wanted;
+    }
+    // Verified inside CalcWantedUnits @ 0x82d62f: total factories stored as CFixedPoint64 (x100,000)
+    let raw_fac = unsafe { *(constr.add(0x2d0) as *const i64) };
+    if !(0..=500_000_000).contains(&raw_fac) {
+        return wanted;
+    }
+    let total_fac = (raw_fac / 100_000) as i32;
+    let is_major = unsafe { *country.add(OFF_COUNTRY_IS_MAJOR) } != 0;
+    let diplo = unsafe { *(country.add(OFF_COUNTRY_DIPLO_PTR) as *const *const u8) };
+    let at_war = if !diplo.is_null() {
+        let is_at_war: DiploIsAtWarFn = unsafe { std::mem::transmute(pie + OFF_DIPLO_IS_AT_WAR) };
+        unsafe { is_at_war(diplo, 0) != 0 }
+    } else {
+        false
+    };
+
+    let cap = if is_major {
+        if at_war {
+            (total_fac.saturating_mul(2).saturating_add(24)).clamp(24, 320)
+        } else {
+            ((total_fac.saturating_mul(3) / 2).saturating_add(16)).clamp(18, 220)
+        }
+    } else if at_war {
+        ((total_fac.saturating_mul(3) / 2).saturating_add(10)).clamp(10, 120)
+    } else {
+        (total_fac.saturating_add(6)).clamp(6, 70)
+    };
+
+    if wanted > cap {
+        AI_DIV_CAP_CLAMPS.fetch_add(1, Ordering::Relaxed);
+        return cap;
+    }
+    wanted
+}
+
+// ============================================================================
+// v1.6 Module 23: Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene
+// Curbs suicidal ocean troop-shuffling through hostile fleets, strengthens convoy
+// escort fuel/threat/avoidance thresholds, and trims bloated garrisons/expeditionaries.
+// All 17 NDefines::NAI verified active in v1.20.x .text with assembly-checked polarity.
+// ============================================================================
+unsafe fn apply_ai_anti_waterworld_once(pie: usize) {
+    if AI_ANTI_WATERWORLD_APPLIED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut changed = 0usize;
+    let raise_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_raise_fp64(pie, name, off, target, true) }
+    };
+    let lower_fp64 = |name: &str, off: usize, target: i64| -> usize {
+        unsafe { ndef_lower_fp64(pie, name, off, target) }
+    };
+    let raise_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_raise_i32(pie, name, off, target, true) }
+    };
+    let lower_i32 = |name: &str, off: usize, target: i32| -> usize {
+        unsafe { ndef_lower_i32(pie, name, off, target) }
+    };
+
+    changed += raise_fp64("CONVOY_NEED_SAFETY_BUFFER", OFF_NDEF_CONVOY_SAFETY_BUF, 155_000);          // 1.30 -> 1.55
+    changed += raise_i32("CONVOY_DEFICIT_BUILD_BOOST_MAX", OFF_NDEF_CONVOY_DEFICIT_MAX, 220);         // 150 -> 220
+    changed += raise_i32("REGION_THREAT_PER_SUNK_CONVOY", OFF_NDEF_THREAT_SUNK_CONVOY, 45);           // 25 -> 45
+    changed += lower_i32("REGION_THREAT_LEVEL_TO_AVOID_REGION", OFF_NDEF_THREAT_AVOID_REG, 150);      // 250 -> 150
+    changed += lower_i32("REGION_THREAT_LEVEL_TO_BLOCK_REGION", OFF_NDEF_THREAT_BLOCK_REG, 1200);     // 2500 -> 1200
+    changed += raise_fp64("AI_CONVOY_DEFENSE_FUEL_RATIO", OFF_NDEF_CONVOY_DEF_FUEL, 25_000);          // 0.15 -> 0.25
+    changed += lower_fp64("CONVOY_DANGER_FOR_MAX_IMPORTANCE", OFF_NDEF_CONVOY_DANGER_MAX, 25_000_000);// 400 -> 250
+    changed += raise_fp64("TRANSFER_DANGER_HOSTILE_SHIPS", OFF_NDEF_XFER_DANGER_SHIPS, 9_000_000);    // 50 -> 90
+    changed += unsafe {
+        ndef_raise_fp64(pie, "NAVAL_TRANSFER_AIR_IMPORTANCE", OFF_NDEF_NAVAL_XFER_AIR_IMP, 150_000, false) // 0.0 -> 1.5
+    };
+    changed += raise_i32("ESTIMATED_CONVOYS_PER_DIVISION", OFF_NDEF_EST_CONVOYS_DIV, 9);              // 6 -> 9
+    changed += lower_fp64("MAX_DISTANCE_NAVAL_INVASION", OFF_NDEF_MAX_DIST_NAVAL_INV, 14_000_000);    // 200 -> 140
+    changed += lower_i32("AREA_DEFENSE_MINCAP_MAX_CAPITAL_DEFENSE", OFF_NDEF_AREA_CAP_MAX, 24);       // 100 -> 24
+    changed += lower_i32("AREA_DEFENSE_MINCAP_MAX_HOME_AREA", OFF_NDEF_AREA_HOME_MAX, 6);             // 10 -> 6
+    changed += raise_fp64("STATE_CONTROL_FOR_AREA_DEFENSE", OFF_NDEF_STATE_CTRL_AREA, 65_000);        // 0.40 -> 0.65
+    changed += lower_fp64("MAX_UNITS_FACTOR_AREA_ORDER", OFF_NDEF_MAX_UNITS_AREA, 55_000);            // 0.75 -> 0.55
+    changed += raise_i32("NUM_DAYS_TO_PULL_EXPEDITIONARIES_BACK", OFF_NDEF_EXPED_PULL_DAYS, 30);      // 14 -> 30
+    changed += lower_fp64("MAX_REQUEST_EXPEDITIONARIES_ARMY_RATIO", OFF_NDEF_EXPED_MAX_RATIO, 20_000);// 0.30 -> 0.20
+
+    log_line(&format!(
+        "[hoi4-rust-accel] AI Anti-Waterworld active: {}/17 convoy/ASW/transfer/garrison defines tuned (auto_resolved={}, fallback={})",
+        changed,
+        NDEF_AUTO_RESOLVED.load(Ordering::Relaxed),
+        NDEF_FALLBACK_USED.load(Ordering::Relaxed),
+    ));
+}
+
+// ============================================================================
 // v1.3 Module 16: Smart Armored & Mechanized AI (Zero Cheats, Industrial-Scaled)
 // 1. Tunes 9 NDefines::NAI tank template/upgrade/XP weights so AI actually designs,
 //    upgrades, and deploys modern armor instead of spamming 1945 pure infantry.
@@ -4583,7 +4843,7 @@ fn emit_report(measured_hours: u64) {
     zones.sort_by(|a, b| b.2.cmp(&a.2));
 
     let mut out = String::new();
-    out.push_str("\n================ HOI4 RUST ACCEL v1.5.0 REPORT ================\n");
+    out.push_str("\n================ HOI4 RUST ACCEL v1.6.0 REPORT ================\n");
     out.push_str(&format!(
         "Measured Hours : {} ({:.2} game days)\n",
         measured_hours,
@@ -4602,7 +4862,7 @@ fn emit_report(measured_hours: u64) {
     let tf_fps = if tf_ns > 0 { 1_000_000_000 / tf_ns } else { 0 };
     let sf_fps = SMOOTH_FPS.load(Ordering::Relaxed);
     out.push_str(&format!(
-        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_air={} ai_smart_economy={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
+        "Config         : target_fps={} smooth_fps={} fast_alloc={} fast_mod={} country_grain={} civil_war_fix={} ai_smart_supply={} ai_capture_empty={} ai_smart_airbase={} ai_tactical_prudence={} ai_smart_naval={} ai_smart_air={} ai_smart_economy={} ai_division_cap={} ai_anti_waterworld={} ai_smart_armor={} ai_smart_peace={} ai_throttle_minors={} fast_sched={} fast_wait={} fast_yield={} fast_event={} no_job_clock={} affinity={} quiet_log={} fast_save={} no_telemetry={}\n",
         tf_fps,
         sf_fps,
         FAST_ALLOC_ENABLED.load(Ordering::Relaxed),
@@ -4616,6 +4876,8 @@ fn emit_report(measured_hours: u64) {
         AI_SMART_NAVAL_ENABLED.load(Ordering::Relaxed),
         AI_SMART_AIR_ENABLED.load(Ordering::Relaxed),
         AI_SMART_ECONOMY_ENABLED.load(Ordering::Relaxed),
+        AI_DIVISION_CAP_ENABLED.load(Ordering::Relaxed),
+        AI_ANTI_WATERWORLD_ENABLED.load(Ordering::Relaxed),
         AI_SMART_ARMOR_ENABLED.load(Ordering::Relaxed),
         AI_SMART_PEACE_ENABLED.load(Ordering::Relaxed),
         AI_THROTTLE_MINORS_ENABLED.load(Ordering::Relaxed),
@@ -4680,8 +4942,9 @@ fn emit_report(measured_hours: u64) {
     }
     if FAST_SAVE_ENABLED.load(Ordering::Relaxed) {
         out.push_str(&format!(
-            "FastSave       : {} blocking fsync() stalls eliminated\n",
+            "FastSave v2    : {} blocking fsync() stalls eliminated | {} zlib streams clamped to Z_BEST_SPEED (1)\n",
             FSYNC_SKIPPED.load(Ordering::Relaxed),
+            ZLIB_FAST_CLAMPS.load(Ordering::Relaxed),
         ));
     }
     if FAST_EVENT_ENABLED.load(Ordering::Relaxed) {
@@ -4762,6 +5025,19 @@ fn emit_report(measured_hours: u64) {
         out.push_str(&format!(
             "SmartEconomy   : Train/truck buffers, repairs, fuel, best-MIO & anti-ally-flood active (applied={})\n",
             AI_SMART_ECONOMY_APPLIED.load(Ordering::Relaxed)
+        ));
+    }
+    if AI_DIVISION_CAP_ENABLED.load(Ordering::Relaxed) {
+        out.push_str(&format!(
+            "DivisionCap    : {} runaway AI wanted-unit targets clamped by factory/major/war cap (defines_applied={})\n",
+            AI_DIV_CAP_CLAMPS.load(Ordering::Relaxed),
+            AI_DIVISION_CAP_APPLIED.load(Ordering::Relaxed)
+        ));
+    }
+    if AI_ANTI_WATERWORLD_ENABLED.load(Ordering::Relaxed) {
+        out.push_str(&format!(
+            "AntiWaterworld : Convoy defense, sea-zone avoidance & garrison/expeditionary hygiene active (applied={})\n",
+            AI_ANTI_WATERWORLD_APPLIED.load(Ordering::Relaxed)
         ));
     }
     out.push_str(&format!(
@@ -5186,7 +5462,7 @@ unsafe extern "C" fn hoi4_accel_init() {
         });
 
     log_line(&format!(
-        "[hoi4-rust-accel v1.5.0] Attached to hoi4 (pid={}, pie_base={:#x}, preset={}, text={:#x}..{:#x})",
+        "[hoi4-rust-accel v1.6.0] Attached to hoi4 (pid={}, pie_base={:#x}, preset={}, text={:#x}..{:#x})",
         std::process::id(),
         base,
         preset,
@@ -5243,6 +5519,32 @@ unsafe extern "C" fn hoi4_accel_init() {
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_ECONOMY", "ai_smart_economy", def_core);
     if want_ai_smart_economy {
         AI_SMART_ECONOMY_ENABLED.store(true, Ordering::Release);
+    }
+    let want_ai_division_cap =
+        !noop_mode && cfg_bool("HOI4_ACCEL_AI_DIVISION_CAP", "ai_division_cap", def_core);
+    if want_ai_division_cap {
+        AI_DIVISION_CAP_ENABLED.store(true, Ordering::Release);
+        if let Some(tramp_wc) = unsafe {
+            install_trampoline_hook(
+                base + OFF_CALC_WANTED_UNITS,
+                &SIG_CALC_WANTED_UNITS,
+                hook_calc_wanted_units as *const () as usize,
+            )
+        } {
+            ORIG_CALC_WANTED_UNITS.store(tramp_wc, Ordering::Release);
+            eprintln!(
+                "[hoi4-rust-accel] Enabled AiDivisionCap (CCountryAI::CalcWantedUnits @ 0x82d5e0 + 7 anti-spam defines)"
+            );
+        } else {
+            eprintln!(
+                "[hoi4-rust-accel] AiDivisionCap: CalcWantedUnits sig mismatch, keeping 7 anti-spam defines active"
+            );
+        }
+    }
+    let want_ai_anti_waterworld =
+        !noop_mode && cfg_bool("HOI4_ACCEL_AI_ANTI_WATERWORLD", "ai_anti_waterworld", def_core);
+    if want_ai_anti_waterworld {
+        AI_ANTI_WATERWORLD_ENABLED.store(true, Ordering::Release);
     }
     let mut want_ai_smart_airbase =
         !noop_mode && cfg_bool("HOI4_ACCEL_AI_SMART_AIRBASE", "ai_smart_airbase", def_core);
@@ -5358,6 +5660,8 @@ unsafe extern "C" fn hoi4_accel_init() {
         || want_ai_smart_naval
         || want_ai_smart_air
         || want_ai_smart_economy
+        || want_ai_division_cap
+        || want_ai_anti_waterworld
         || want_ai_smart_armor
         || want_ai_smart_peace;
     if need_session_hook {
@@ -5767,15 +6071,26 @@ unsafe extern "C" fn hoi4_accel_init() {
         }
     }
 
-    // Breakthrough 6: Fast Save (skip blocking synchronous fsync @ 0x3672b60)
+    // Breakthrough 6: Fast Save v2 (skip blocking fsync @ 0x3672b60 + fast zlib level=1 @ 0x359a670)
     if !noop_mode && env_bool("HOI4_ACCEL_FAST_SAVE", "fast_save", def_fsave) {
         unsafe {
-            if verify_sig(base + OFF_FILE_FSYNC, &SIG_FILE_FSYNC)
-                && install_abs_jmp(base + OFF_FILE_FSYNC, hook_fast_fsync as *const () as usize)
-            {
+            let fsync_ok = verify_sig(base + OFF_FILE_FSYNC, &SIG_FILE_FSYNC)
+                && install_abs_jmp(base + OFF_FILE_FSYNC, hook_fast_fsync as *const () as usize);
+            let zlib_ok = if let Some(tramp_z) = install_trampoline_hook(
+                base + OFF_DEFLATE_INIT2,
+                &SIG_DEFLATE_INIT2,
+                hook_deflate_init2 as *const () as usize,
+            ) {
+                ORIG_DEFLATE_INIT2.store(tramp_z, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            if fsync_ok || zlib_ok {
                 FAST_SAVE_ENABLED.store(true, Ordering::Release);
                 eprintln!(
-                    "[hoi4-rust-accel] Enabled FastSave (eliminated blocking synchronous fsync stalls)"
+                    "[hoi4-rust-accel] Enabled FastSave v2 (skip_fsync={}, fast_zlib_level1={})",
+                    fsync_ok, zlib_ok
                 );
             }
         }
@@ -5813,13 +6128,13 @@ unsafe extern "C" fn hoi4_accel_fini() {
         let act_s = ACTIVE_SIM_NS.load(Ordering::Relaxed) as f64 / 1e9;
         let days = LAST_HB_DAYS_TOTAL.load(Ordering::Relaxed);
         let summary = format!(
-            "\n================ HOI4 RUST ACCEL v1.5.0 SESSION SUMMARY ================\n\
+            "\n================ HOI4 RUST ACCEL v1.6.0 SESSION SUMMARY ================\n\
              Wall Time      : {:.1} s | Frames: {} | Unpaused FPS: {:.1}\n\
              NDefResolver   : {} scanned | {} auto-resolved | {} fallback\n\
              CaptureEmpty   : {} captured ({} Hub/Port/VP priority)\n\
              SmartSupply    : {} wartime land supply_node hubs queued\n\
-             SmartAirbase   : {} air_base queue boosts | SmartArmor: {} strategy boosts | SmartPeace: {} adjusts\n\
-             MinorAIThrot   : {} skipped / {} executed | QuietLog: {} spam suppressed | FastSave: {} fsyncs skipped\n\
+             SmartAirbase   : {} air_base boosts | SmartArmor: {} boosts | DivisionCap: {} clamps | SmartPeace: {} adjusts\n\
+             MinorAIThrot   : {} skipped / {} executed | QuietLog: {} spam suppressed | FastSave v2: {} fsyncs / {} zlib\n\
              Tracked 30d    : {} full game days logged (set profile=1 in hoi4_accel.ini for full zone+SIGPROF breakdown)\n\
              ========================================================================\n",
             wall_s,
@@ -5833,11 +6148,13 @@ unsafe extern "C" fn hoi4_accel_fini() {
             AI_SUPPLY_HUBS_QUEUED.load(Ordering::Relaxed),
             AIRBASE_PRIO_BOOSTS.load(Ordering::Relaxed),
             AI_ARMOR_STRATEGY_BOOSTS.load(Ordering::Relaxed),
+            AI_DIV_CAP_CLAMPS.load(Ordering::Relaxed),
             PEACE_BORDERGORE_ADJUSTS.load(Ordering::Relaxed),
             MINOR_AI_SKIPPED.load(Ordering::Relaxed),
             MINOR_AI_EXECUTED.load(Ordering::Relaxed),
             LOG_SUPPRESSED.load(Ordering::Relaxed),
             FSYNC_SKIPPED.load(Ordering::Relaxed),
+            ZLIB_FAST_CLAMPS.load(Ordering::Relaxed),
             days,
         );
         log_block(&summary);

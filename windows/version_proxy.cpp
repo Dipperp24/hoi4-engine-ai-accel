@@ -1,5 +1,5 @@
 // ============================================================================
-// hoi4-accel v1.5.0-win64: Non-Destructive Windows x86_64 Engine & AI Accelerator
+// hoi4-accel v1.6.0-win64: Non-Destructive Windows x86_64 Engine & AI Accelerator
 // Target: Hearts of Iron IV v1.20.x (Operation Postern, PE32+ x86-64)
 //
 // Drop `version.dll` (and optional `hoi4_accel.ini`) next to `hoi4.exe`.
@@ -131,6 +131,7 @@ static constexpr uintptr_t RVA_EXEC_TASK_NOW2         = 0x255d186;
 static constexpr uintptr_t RVA_EXEC_TASK_LOCKADD_END  = 0x255d1b3;
 static constexpr uintptr_t RVA_POP_TASK_OR_WAIT       = 0x255d2a0;
 static constexpr uintptr_t RVA_FILE_FLUSH             = 0x259d9e0;
+static constexpr uintptr_t RVA_DEFLATE_INIT2          = 0x24cd100;
 static constexpr uintptr_t RVA_SWITCH_TO_THREAD_THUNK = 0x25a6e48;
 static constexpr uintptr_t RVA_TELEMETRY_CALL         = 0x20e9aa6;
 
@@ -270,6 +271,35 @@ static constexpr uintptr_t RVA_NDEF_MIO_ASSIGN_RAND       = 0x33e9fc8; // i32  (
 static constexpr uintptr_t RVA_NDEF_MOD_EQ_UPG_PASS       = 0x33e5de8; // i32  (4 -> 8)
 static constexpr uintptr_t RVA_NDEF_MAX_SUPPLY_DIV        = 0x33e8c80; // fp64 (175,000 -> 200,000)
 static constexpr uintptr_t RVA_NDEF_ALLY_ASSIST_PCT       = 0x33e9228; // fp64 (50,000 -> 75,000)
+
+// v1.6: Industrial-Scaled AI Division Cap (CCountryAI::CalcWantedUnits @ 0x0698f70 + 7 NDefines::NAI)
+static constexpr uintptr_t RVA_CALC_WANTED_UNITS          = 0x0698f70;
+static constexpr uintptr_t RVA_NDEF_MIN_SUPPLY_SANITY     = 0x33e8be0; // i32  (100 -> 20)
+static constexpr uintptr_t RVA_NDEF_WANTED_MP_DIVISOR     = 0x33e6d70; // i32  (21000 -> 30000)
+static constexpr uintptr_t RVA_NDEF_WANTED_W_FACTORIES    = 0x33e6e90; // fp64 (45,000 -> 55,000)
+static constexpr uintptr_t RVA_NDEF_WANTED_W_MANPOWER     = 0x33e6f28; // fp64 (30,000 -> 20,000)
+static constexpr uintptr_t RVA_NDEF_WANTED_MAX_CAP        = 0x33e704c; // i32  (500 -> 320)
+static constexpr uintptr_t RVA_NDEF_RM_OBSOLETE_TMPL_D    = 0x33e7d74; // i32  (180 -> 60)
+static constexpr uintptr_t RVA_NDEF_CHECK_BEST_TMPL_D     = 0x33e7980; // i32  (7 -> 5)
+
+// v1.6: Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene (17 active v1.20.x NDefines::NAI)
+static constexpr uintptr_t RVA_NDEF_CONVOY_SAFETY_BUF     = 0x33e83a8; // fp64 (130,000 -> 155,000)
+static constexpr uintptr_t RVA_NDEF_CONVOY_DEFICIT_MAX    = 0x33e8448; // i32  (150 -> 220)
+static constexpr uintptr_t RVA_NDEF_THREAT_SUNK_CONVOY    = 0x33e84f0; // i32  (25 -> 45)
+static constexpr uintptr_t RVA_NDEF_THREAT_AVOID_REG      = 0x33e8554; // i32  (250 -> 150)
+static constexpr uintptr_t RVA_NDEF_THREAT_BLOCK_REG      = 0x33e8610; // i32  (2500 -> 1200)
+static constexpr uintptr_t RVA_NDEF_CONVOY_DEF_FUEL       = 0x33e7cf0; // fp64 (15,000 -> 25,000)
+static constexpr uintptr_t RVA_NDEF_CONVOY_DANGER_MAX     = 0x33e6860; // fp64 (40,000,000 -> 25,000,000)
+static constexpr uintptr_t RVA_NDEF_XFER_DANGER_SHIPS     = 0x33e9300; // fp64 (5,000,000 -> 9,000,000)
+static constexpr uintptr_t RVA_NDEF_NAVAL_XFER_AIR_IMP    = 0x33ebfa0; // fp64 (0 -> 150,000, require_pos=false)
+static constexpr uintptr_t RVA_NDEF_EST_CONVOYS_DIV       = 0x33ead0c; // i32  (6 -> 9)
+static constexpr uintptr_t RVA_NDEF_MAX_DIST_NAVAL_INV    = 0x33e8aa0; // fp64 (20,000,000 -> 14,000,000)
+static constexpr uintptr_t RVA_NDEF_AREA_CAP_MAX          = 0x33e8ddc; // i32  (100 -> 24)
+static constexpr uintptr_t RVA_NDEF_AREA_HOME_MAX         = 0x33e8f38; // i32  (10 -> 6)
+static constexpr uintptr_t RVA_NDEF_STATE_CTRL_AREA       = 0x33e9190; // fp64 (40,000 -> 65,000)
+static constexpr uintptr_t RVA_NDEF_MAX_UNITS_AREA        = 0x33ead68; // fp64 (75,000 -> 55,000)
+static constexpr uintptr_t RVA_NDEF_EXPED_PULL_DAYS       = 0x33eafe0; // i32  (14 -> 30)
+static constexpr uintptr_t RVA_NDEF_EXPED_MAX_RATIO       = 0x33ea9c0; // fp64 (30,000 -> 20,000)
 
 // v1.1: Smart Airbase Expansion (CAIConstruction::GetBuildingQueuePrio + Air Coverage NDefines::NAI)
 static constexpr uintptr_t RVA_GET_BLDG_QUEUE_PRIO    = 0x1395220;
@@ -456,6 +486,15 @@ static constexpr uint8_t SIG_EMPTY_TILE_BRANCH[20] = {
     0x48, 0x8b, 0x45, 0xa0, 0x48, 0x39, 0x45, 0xa8, 0x7c, 0x78,
     0x48, 0x8b, 0x45, 0xb0, 0x48, 0x3b, 0x45, 0xb8, 0x7c, 0x6e
 };
+static constexpr uint8_t SIG_CALC_WANTED_UNITS[17] = {
+    0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x53, 0x56,
+    0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint8_t SIG_DEFLATE_INIT2[21] = {
+    0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41,
+    0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x84,
+    0x24, 0x80, 0x00, 0x00, 0x00
+};
 
 // ============================================================================
 // 3. Timing, State & Profiler Tables
@@ -508,6 +547,10 @@ static std::atomic<bool> g_ai_smart_air_enabled{false};
 static std::atomic<bool> g_ai_smart_air_applied{false};
 static std::atomic<bool> g_ai_smart_economy_enabled{false};
 static std::atomic<bool> g_ai_smart_economy_applied{false};
+static std::atomic<bool> g_ai_division_cap_enabled{false};
+static std::atomic<bool> g_ai_division_cap_applied{false};
+static std::atomic<bool> g_ai_anti_waterworld_enabled{false};
+static std::atomic<bool> g_ai_anti_waterworld_applied{false};
 static std::atomic<bool> g_ai_smart_armor_enabled{false};
 static std::atomic<bool> g_ai_smart_armor_defines_applied{false};
 static std::atomic<bool> g_ai_smart_peace_enabled{false};
@@ -517,6 +560,7 @@ static std::atomic<bool> g_ai_throttle_minors_enabled{false};
 static std::atomic<uint64_t> g_sched_watcher_polls{0};
 static std::atomic<uint64_t> g_yield_elided{0};
 static std::atomic<uint64_t> g_fsync_skipped{0};
+static std::atomic<uint64_t> g_zlib_fast_clamps{0};
 static std::atomic<uint64_t> g_telemetry_blocked{0};
 static std::atomic<uint64_t> g_log_allowed{0};
 static std::atomic<uint64_t> g_log_suppressed{0};
@@ -531,6 +575,7 @@ static std::atomic<uint64_t> g_ai_empty_tiles_captured{0};
 static std::atomic<uint64_t> g_ai_empty_vip_captures{0};
 static std::atomic<uint64_t> g_airbase_prio_boosts{0};
 static std::atomic<uint64_t> g_ai_armor_strategy_boosts{0};
+static std::atomic<uint64_t> g_ai_div_cap_clamps{0};
 static std::atomic<uint64_t> g_peace_bordergore_adjusts{0};
 static std::atomic<uint64_t> g_minor_ai_skipped{0};
 static std::atomic<uint64_t> g_minor_ai_executed{0};
@@ -575,6 +620,8 @@ static std::atomic<uintptr_t> g_orig_fix_supply_bottlenecks{0};
 static std::atomic<uintptr_t> g_orig_get_bldg_queue_prio{0};
 static std::atomic<uintptr_t> g_orig_get_strategy_value{0};
 static std::atomic<uintptr_t> g_orig_peace_calc_state_score{0};
+static std::atomic<uintptr_t> g_orig_calc_wanted_units{0};
+static std::atomic<uintptr_t> g_orig_deflate_init2{0};
 static std::atomic<uintptr_t> g_orig_country_ai_pass1{0};
 static std::atomic<uintptr_t> g_orig_country_ai_pass2{0};
 static std::atomic<uintptr_t> g_supply_node_bldg_ptr{0};
@@ -970,13 +1017,14 @@ static void maybe_log_live_heartbeat(const uint8_t* gs, uint64_t now) {
     char msg[512];
     std::snprintf(
         msg, sizeof(msg),
-        "[hoi4-accel] Live 30d (Y%u D%03u): %.1f ms/day (%.1f FPS) | empty_cap=%llu (vip=%llu) | supply_hubs=%llu | airbase=%llu | armor=%llu | peace=%llu | minor_skip=%.0f%%\r\n",
+        "[hoi4-accel] Live 30d (Y%u D%03u): %.1f ms/day (%.1f FPS) | empty_cap=%llu (vip=%llu) | supply_hubs=%llu | airbase=%llu | armor=%llu | div_cap=%llu | peace=%llu | minor_skip=%.0f%%\r\n",
         year, doy, ms_day, fps,
         static_cast<unsigned long long>(g_ai_empty_tiles_captured.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_empty_vip_captures.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_supply_hubs_queued.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_airbase_prio_boosts.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_ai_armor_strategy_boosts.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_ai_div_cap_clamps.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_peace_bordergore_adjusts.load(std::memory_order_relaxed)),
         skip_pct
     );
@@ -990,6 +1038,8 @@ static void apply_ai_tactical_prudence_once();
 static void apply_ai_smart_naval_once();
 static void apply_ai_smart_air_once();
 static void apply_ai_smart_economy_once();
+static void apply_ai_division_cap_once();
+static void apply_ai_anti_waterworld_once();
 static void apply_ai_smart_armor_once();
 static void apply_ai_smart_peace_once();
 
@@ -1119,6 +1169,14 @@ extern "C" void hook_update_one_frame(uint8_t* idler, uint8_t allow_sim) {
             if (g_ai_smart_economy_enabled.load(std::memory_order_relaxed) &&
                 !g_ai_smart_economy_applied.load(std::memory_order_relaxed)) {
                 apply_ai_smart_economy_once();
+            }
+            if (g_ai_division_cap_enabled.load(std::memory_order_relaxed) &&
+                !g_ai_division_cap_applied.load(std::memory_order_relaxed)) {
+                apply_ai_division_cap_once();
+            }
+            if (g_ai_anti_waterworld_enabled.load(std::memory_order_relaxed) &&
+                !g_ai_anti_waterworld_applied.load(std::memory_order_relaxed)) {
+                apply_ai_anti_waterworld_once();
             }
             if (g_ai_smart_peace_enabled.load(std::memory_order_relaxed) &&
                 !g_ai_smart_peace_defines_applied.load(std::memory_order_relaxed)) {
@@ -1816,6 +1874,38 @@ extern "C" void hook_set_logger(uint8_t* new_logger) {
 extern "C" int hook_fast_flush(void* /*file_handle*/) {
     g_fsync_skipped.fetch_add(1, std::memory_order_relaxed);
     return 1;
+}
+
+using DeflateInit2Fn = int (*)(
+    void* strm,
+    int level,
+    int method,
+    int window_bits,
+    int mem_level,
+    int strategy,
+    const char* version,
+    int stream_size
+);
+
+extern "C" int hook_deflate_init2(
+    void* strm,
+    int level,
+    int method,
+    int window_bits,
+    int mem_level,
+    int strategy,
+    const char* version,
+    int stream_size
+) {
+    auto orig = reinterpret_cast<DeflateInit2Fn>(
+        g_orig_deflate_init2.load(std::memory_order_relaxed)
+    );
+    int fast_level = level;
+    if (level == -1 || level > 1) {
+        g_zlib_fast_clamps.fetch_add(1, std::memory_order_relaxed);
+        fast_level = 1;
+    }
+    return orig(strm, fast_level, method, window_bits, mem_level, strategy, version, stream_size);
 }
 
 using TelemetryPayloadDtorFn = void (*)(void* payload);
@@ -3103,6 +3193,72 @@ static void apply_ai_smart_economy_once() {
     append_log_line(msg);
 }
 
+// --- v1.6 Industrial-Scaled AI Division Cap (7 anti-spam/template NDefines::NAI + CalcWantedUnits hook) ---
+static void apply_ai_division_cap_once() {
+    bool expected = false;
+    if (!g_ai_division_cap_applied.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+    if (g_exe_base == 0) return;
+
+    int changed = 0;
+    changed += ndef_lower_i32("MIN_SUPPLY_USE_SANITY_CAP",        RVA_NDEF_MIN_SUPPLY_SANITY,  20);
+    changed += ndef_raise_i32("WANTED_UNITS_MANPOWER_DIVISOR",    RVA_NDEF_WANTED_MP_DIVISOR,  30000, true);
+    changed += ndef_raise_fp64("WANTED_UNITS_WEIGHT_FACTORIES",   RVA_NDEF_WANTED_W_FACTORIES, 55000LL, true);
+    changed += ndef_lower_fp64("WANTED_UNITS_WEIGHT_MANPOWER",    RVA_NDEF_WANTED_W_MANPOWER,  20000LL);
+    changed += ndef_lower_i32("WANTED_UNITS_MAX_WANTED_CAP",      RVA_NDEF_WANTED_MAX_CAP,     320);
+    changed += ndef_lower_i32("REMOVE_OBSOLETE_TEMPLATE_DAYS",    RVA_NDEF_RM_OBSOLETE_TMPL_D, 60);
+    changed += ndef_lower_i32("DAYS_BETWEEN_CHECK_BEST_TEMPLATE", RVA_NDEF_CHECK_BEST_TMPL_D,  5);
+
+    char msg[256];
+    std::snprintf(
+        msg, sizeof(msg),
+        "[hoi4-accel] AI Division Cap active: %d/7 anti-spam/template defines tuned + CalcWantedUnits hook\r\n",
+        changed
+    );
+    append_log_line(msg);
+}
+
+// --- v1.6 Anti-Waterworld, Convoy Defense & Garrison/Expeditionary Hygiene (17 active v1.20.x NDefines::NAI) ---
+static void apply_ai_anti_waterworld_once() {
+    bool expected = false;
+    if (!g_ai_anti_waterworld_applied.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+    if (g_exe_base == 0) return;
+
+    int changed = 0;
+    changed += ndef_raise_fp64("CONVOY_NEED_SAFETY_BUFFER",              RVA_NDEF_CONVOY_SAFETY_BUF,  155000LL, true);
+    changed += ndef_raise_i32("CONVOY_DEFICIT_BUILD_BOOST_MAX",          RVA_NDEF_CONVOY_DEFICIT_MAX, 220, true);
+    changed += ndef_raise_i32("REGION_THREAT_PER_SUNK_CONVOY",           RVA_NDEF_THREAT_SUNK_CONVOY, 45, true);
+    changed += ndef_lower_i32("REGION_THREAT_LEVEL_TO_AVOID_REGION",     RVA_NDEF_THREAT_AVOID_REG,   150);
+    changed += ndef_lower_i32("REGION_THREAT_LEVEL_TO_BLOCK_REGION",     RVA_NDEF_THREAT_BLOCK_REG,   1200);
+    changed += ndef_raise_fp64("AI_CONVOY_DEFENSE_FUEL_RATIO",           RVA_NDEF_CONVOY_DEF_FUEL,    25000LL, true);
+    changed += ndef_lower_fp64("CONVOY_DANGER_FOR_MAX_IMPORTANCE",       RVA_NDEF_CONVOY_DANGER_MAX,  25000000LL);
+    changed += ndef_raise_fp64("TRANSFER_DANGER_HOSTILE_SHIPS",          RVA_NDEF_XFER_DANGER_SHIPS,  9000000LL, true);
+    changed += ndef_raise_fp64("NAVAL_TRANSFER_AIR_IMPORTANCE",          RVA_NDEF_NAVAL_XFER_AIR_IMP, 150000LL, false);
+    changed += ndef_raise_i32("ESTIMATED_CONVOYS_PER_DIVISION",          RVA_NDEF_EST_CONVOYS_DIV,    9, true);
+    changed += ndef_lower_fp64("MAX_DISTANCE_NAVAL_INVASION",            RVA_NDEF_MAX_DIST_NAVAL_INV, 14000000LL);
+    changed += ndef_lower_i32("AREA_DEFENSE_MINCAP_MAX_CAPITAL_DEFENSE", RVA_NDEF_AREA_CAP_MAX,       24);
+    changed += ndef_lower_i32("AREA_DEFENSE_MINCAP_MAX_HOME_AREA",       RVA_NDEF_AREA_HOME_MAX,      6);
+    changed += ndef_raise_fp64("STATE_CONTROL_FOR_AREA_DEFENSE",         RVA_NDEF_STATE_CTRL_AREA,    65000LL, true);
+    changed += ndef_lower_fp64("MAX_UNITS_FACTOR_AREA_ORDER",            RVA_NDEF_MAX_UNITS_AREA,     55000LL);
+    changed += ndef_raise_i32("NUM_DAYS_TO_PULL_EXPEDITIONARIES_BACK",   RVA_NDEF_EXPED_PULL_DAYS,    30, true);
+    changed += ndef_lower_fp64("MAX_REQUEST_EXPEDITIONARIES_ARMY_RATIO", RVA_NDEF_EXPED_MAX_RATIO,    20000LL);
+
+    char msg[256];
+    std::snprintf(
+        msg, sizeof(msg),
+        "[hoi4-accel] AI Anti-Waterworld active: %d/17 convoy/ASW/transfer/garrison defines tuned (auto_resolved=%llu, fallback=%llu)\r\n",
+        changed,
+        static_cast<unsigned long long>(g_ndef_auto_resolved.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_ndef_fallback_used.load(std::memory_order_relaxed))
+    );
+    append_log_line(msg);
+}
+
 // --- v1.2 Smart Peace Conference Anti-Bordergore (CPeaceWinnerAi::CalcStateActionScore @ 0x1a8ca20) ---
 // MSVC x64 ABI: CFixedPoint64 return uses hidden out_ret pointer in %rcx!
 using PeaceCalcStateScoreFn = int64_t* (*)(
@@ -3288,6 +3444,80 @@ __forceinline uint8_t* get_country_from_ai(uint8_t* self) {
     const auto* owner_vt = *reinterpret_cast<const uintptr_t* const*>(owner);
     if (!owner_vt || owner_vt[0x50 / 8] == 0) return nullptr;
     return reinterpret_cast<OwnerAccessCountryFn>(owner_vt[0x50 / 8])(owner);
+}
+
+using CalcWantedUnitsFn = int32_t (*)(uint8_t* ai, uint8_t* out_debug);
+
+extern "C" int32_t hook_calc_wanted_units(uint8_t* ai, uint8_t* out_debug) {
+    auto orig = reinterpret_cast<CalcWantedUnitsFn>(
+        g_orig_calc_wanted_units.load(std::memory_order_relaxed)
+    );
+    int32_t wanted = orig(ai, out_debug);
+    if (wanted <= 8 || ai == nullptr || g_exe_base == 0) {
+        return wanted;
+    }
+
+    uint8_t* country = get_country_from_ai(ai);
+    if (country == nullptr) {
+        return wanted;
+    }
+    auto has_human = reinterpret_cast<CountryHasHumanFn>(
+        g_exe_base + RVA_COUNTRY_HAS_HUMAN
+    );
+    if (has_human(country) != 0) {
+        return wanted;
+    }
+
+    const auto* constr = *reinterpret_cast<const uint8_t* const*>(
+        country + OFF_COUNTRY_CONSTR_PTR
+    );
+    if (constr == nullptr) {
+        return wanted;
+    }
+    // Verified inside CalcWantedUnits @ 0x140698fd0: total factories as CFixedPoint64 (x100,000)
+    int64_t raw_fac = *reinterpret_cast<const int64_t*>(constr + 0x2d0);
+    if (raw_fac < 0 || raw_fac > 500000000LL) {
+        return wanted;
+    }
+    int32_t total_fac = static_cast<int32_t>(raw_fac / 100000LL);
+    bool is_major = (country[OFF_COUNTRY_IS_MAJOR] != 0);
+    const auto* diplo = *reinterpret_cast<const uint8_t* const*>(
+        country + OFF_COUNTRY_DIPLO_PTR
+    );
+    bool at_war = false;
+    if (diplo != nullptr) {
+        auto is_at_war = reinterpret_cast<DiploIsAtWarFn>(
+            g_exe_base + RVA_DIPLO_IS_AT_WAR
+        );
+        at_war = (is_at_war(diplo, 0) != 0);
+    }
+
+    int32_t cap = 0;
+    if (is_major) {
+        if (at_war) {
+            cap = total_fac * 2 + 24;
+            if (cap < 24) cap = 24;
+            if (cap > 320) cap = 320;
+        } else {
+            cap = (total_fac * 3) / 2 + 16;
+            if (cap < 18) cap = 18;
+            if (cap > 220) cap = 220;
+        }
+    } else if (at_war) {
+        cap = (total_fac * 3) / 2 + 10;
+        if (cap < 10) cap = 10;
+        if (cap > 120) cap = 120;
+    } else {
+        cap = total_fac + 6;
+        if (cap < 6) cap = 6;
+        if (cap > 70) cap = 70;
+    }
+
+    if (wanted > cap) {
+        g_ai_div_cap_clamps.fetch_add(1, std::memory_order_relaxed);
+        return cap;
+    }
+    return wanted;
 }
 
 // --- v1.3 Smart Armored & Mechanized AI (CAIStrategyStore::GetStrategyValue + Tank NDefines) ---
@@ -3675,7 +3905,7 @@ static void emit_report(uint64_t measured_hours) {
     uint64_t tf_fps = (tf_ns > 0) ? (1000000000ULL / tf_ns) : 0;
     uint64_t sf_fps = g_smooth_fps.load(std::memory_order_relaxed);
 
-    put("\r\n================ HOI4 ACCEL v1.5.0-win64 REPORT ================\r\n");
+    put("\r\n================ HOI4 ACCEL v1.6.0-win64 REPORT ================\r\n");
     put("Measured Hours : %llu (%.2f game days)\r\n",
         static_cast<unsigned long long>(measured_hours), days);
     put("Wall Time      : %.3f s\r\n", wall_s);
@@ -3683,7 +3913,7 @@ static void emit_report(uint64_t measured_hours) {
         hours_per_sec, days_per_sec, ms_per_day);
     put("CPU Utilization: %.2fs CPU in %.2fs wall  =>  %.2f active cores (of %lu logical)\r\n",
         cpu_s, wall_s, active_cores, static_cast<unsigned long>(si.dwNumberOfProcessors));
-    put("Config         : target_fps=%llu smooth_fps=%llu fast_alloc=%d fast_mod=%d country_grain=%d civil_war_fix=%d ai_smart_supply=%d ai_capture_empty=%d ai_smart_airbase=%d ai_tactical_prudence=%d ai_smart_naval=%d ai_smart_air=%d ai_smart_economy=%d ai_smart_armor=%d ai_smart_peace=%d ai_throttle_minors=%d fast_sched=%d fast_wait=%d fast_yield=%d no_job_clock=%d affinity=%d quiet_log=%d fast_save=%d no_telemetry=%d\r\n",
+    put("Config         : target_fps=%llu smooth_fps=%llu fast_alloc=%d fast_mod=%d country_grain=%d civil_war_fix=%d ai_smart_supply=%d ai_capture_empty=%d ai_smart_airbase=%d ai_tactical_prudence=%d ai_smart_naval=%d ai_smart_air=%d ai_smart_economy=%d ai_division_cap=%d ai_anti_waterworld=%d ai_smart_armor=%d ai_smart_peace=%d ai_throttle_minors=%d fast_sched=%d fast_wait=%d fast_yield=%d no_job_clock=%d affinity=%d quiet_log=%d fast_save=%d no_telemetry=%d\r\n",
         static_cast<unsigned long long>(tf_fps),
         static_cast<unsigned long long>(sf_fps),
         g_fast_alloc_enabled.load() ? 1 : 0,
@@ -3697,6 +3927,8 @@ static void emit_report(uint64_t measured_hours) {
         g_ai_smart_naval_enabled.load() ? 1 : 0,
         g_ai_smart_air_enabled.load() ? 1 : 0,
         g_ai_smart_economy_enabled.load() ? 1 : 0,
+        g_ai_division_cap_enabled.load() ? 1 : 0,
+        g_ai_anti_waterworld_enabled.load() ? 1 : 0,
         g_ai_smart_armor_enabled.load() ? 1 : 0,
         g_ai_smart_peace_enabled.load() ? 1 : 0,
         g_ai_throttle_minors_enabled.load() ? 1 : 0,
@@ -3750,8 +3982,9 @@ static void emit_report(uint64_t measured_hours) {
             static_cast<unsigned long long>(g_log_suppressed.load()));
     }
     if (g_fast_save_enabled.load()) {
-        put("FastSave       : %llu blocking FlushFileBuffers() stalls eliminated\r\n",
-            static_cast<unsigned long long>(g_fsync_skipped.load()));
+        put("FastSave v2    : %llu blocking FlushFileBuffers() stalls eliminated | %llu zlib streams clamped to Z_BEST_SPEED (1)\r\n",
+            static_cast<unsigned long long>(g_fsync_skipped.load()),
+            static_cast<unsigned long long>(g_zlib_fast_clamps.load()));
     }
     if (g_no_telemetry_enabled.load()) {
         put("NoTelemetry    : %llu SDK telemetry payloads suppressed cleanly\r\n",
@@ -3806,6 +4039,15 @@ static void emit_report(uint64_t measured_hours) {
     if (g_ai_smart_economy_enabled.load()) {
         put("SmartEconomy   : Train/truck buffers, repairs, fuel, best-MIO & anti-ally-flood active (applied=%d)\r\n",
             g_ai_smart_economy_applied.load() ? 1 : 0);
+    }
+    if (g_ai_division_cap_enabled.load()) {
+        put("DivisionCap    : %llu runaway AI wanted-unit targets clamped by factory/major/war cap (defines_applied=%d)\r\n",
+            static_cast<unsigned long long>(g_ai_div_cap_clamps.load()),
+            g_ai_division_cap_applied.load() ? 1 : 0);
+    }
+    if (g_ai_anti_waterworld_enabled.load()) {
+        put("AntiWaterworld : Convoy defense, sea-zone avoidance & garrison/expeditionary hygiene active (applied=%d)\r\n",
+            g_ai_anti_waterworld_applied.load() ? 1 : 0);
     }
     put("NDefResolver   : %llu defines scanned in .text | %llu auto-resolved by name+type | %llu fallback\r\n",
         static_cast<unsigned long long>(g_ndef_scanned_total.load()),
@@ -3931,13 +4173,13 @@ static void maybe_emit_exit_report() {
         char summary[1024];
         std::snprintf(
             summary, sizeof(summary),
-            "\r\n================ HOI4 ACCEL v1.5.0-win64 SESSION SUMMARY ================\r\n"
+            "\r\n================ HOI4 ACCEL v1.6.0-win64 SESSION SUMMARY ================\r\n"
             "Wall Time      : %.1f s | Frames: %llu | Unpaused FPS: %.1f\r\n"
             "NDefResolver   : %llu scanned | %llu auto-resolved | %llu fallback\r\n"
             "CaptureEmpty   : %llu captured (%llu Hub/Port/VP priority)\r\n"
             "SmartSupply    : %llu wartime land supply_node hubs queued\r\n"
-            "SmartAirbase   : %llu air_base boosts | SmartArmor: %llu strategy boosts | SmartPeace: %llu adjusts\r\n"
-            "MinorAIThrot   : %llu skipped / %llu executed | QuietLog: %llu spam suppressed | FastSave: %llu flushes skipped\r\n"
+            "SmartAirbase   : %llu air_base boosts | SmartArmor: %llu boosts | DivisionCap: %llu clamps | SmartPeace: %llu adjusts\r\n"
+            "MinorAIThrot   : %llu skipped / %llu executed | QuietLog: %llu spam suppressed | FastSave v2: %llu flushes / %llu zlib\r\n"
             "Tracked 30d    : %llu full game days logged (set profile=1 in hoi4_accel.ini for full zone breakdown)\r\n"
             "=========================================================================\r\n",
             wall_s,
@@ -3951,11 +4193,13 @@ static void maybe_emit_exit_report() {
             static_cast<unsigned long long>(g_ai_supply_hubs_queued.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_airbase_prio_boosts.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_ai_armor_strategy_boosts.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_ai_div_cap_clamps.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_peace_bordergore_adjusts.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_minor_ai_skipped.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_minor_ai_executed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_log_suppressed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_fsync_skipped.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_zlib_fast_clamps.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_last_hb_days_total.load(std::memory_order_relaxed))
         );
         append_log_line(summary);
@@ -4049,7 +4293,7 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
     std::snprintf(
         hdr,
         sizeof(hdr),
-        "[hoi4-accel v1.5.0-win64] Attached to hoi4.exe (pid=%lu, base=0x%llx, preset=%s, text=0x%llx..0x%llx)\r\n",
+        "[hoi4-accel v1.6.0-win64] Attached to hoi4.exe (pid=%lu, base=0x%llx, preset=%s, text=0x%llx..0x%llx)\r\n",
         static_cast<unsigned long>(GetCurrentProcessId()),
         static_cast<unsigned long long>(g_exe_base),
         preset,
@@ -4102,6 +4346,28 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
                                  get_cfg_bool("HOI4_ACCEL_AI_SMART_ECONOMY", L"ai_smart_economy", def_core);
     if (want_ai_smart_economy) {
         g_ai_smart_economy_enabled.store(true, std::memory_order_release);
+    }
+    bool want_ai_division_cap = !noop_mode &&
+                                get_cfg_bool("HOI4_ACCEL_AI_DIVISION_CAP", L"ai_division_cap", def_core);
+    if (want_ai_division_cap) {
+        g_ai_division_cap_enabled.store(true, std::memory_order_release);
+        uintptr_t tramp_wc = install_trampoline_hook(
+            g_exe_base + RVA_CALC_WANTED_UNITS,
+            SIG_CALC_WANTED_UNITS,
+            sizeof(SIG_CALC_WANTED_UNITS),
+            reinterpret_cast<uintptr_t>(&hook_calc_wanted_units)
+        );
+        if (tramp_wc != 0) {
+            g_orig_calc_wanted_units.store(tramp_wc, std::memory_order_release);
+            append_log_line("[hoi4-accel] Enabled AiDivisionCap (CCountryAI::CalcWantedUnits @ 0x0698f70 + 7 anti-spam defines)\r\n");
+        } else {
+            append_log_line("[hoi4-accel] AiDivisionCap: CalcWantedUnits sig mismatch, keeping 7 anti-spam defines active\r\n");
+        }
+    }
+    bool want_ai_anti_waterworld = !noop_mode &&
+                                   get_cfg_bool("HOI4_ACCEL_AI_ANTI_WATERWORLD", L"ai_anti_waterworld", def_core);
+    if (want_ai_anti_waterworld) {
+        g_ai_anti_waterworld_enabled.store(true, std::memory_order_release);
     }
     bool want_ai_smart_airbase = !noop_mode &&
                                  get_cfg_bool("HOI4_ACCEL_AI_SMART_AIRBASE", L"ai_smart_airbase", def_core);
@@ -4211,6 +4477,8 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
                             want_ai_smart_naval ||
                             want_ai_smart_air ||
                             want_ai_smart_economy ||
+                            want_ai_division_cap ||
+                            want_ai_anti_waterworld ||
                             want_ai_smart_armor ||
                             want_ai_smart_peace;
     if (need_frame_hooks) {
@@ -4415,16 +4683,33 @@ static void hoi4_accel_init(HINSTANCE hinst_dll) {
         }
     }
 
-    // 10. FastSave (CFile::Flush @ 0x259d9e0)
+    // 10. FastSave v2 (CFile::Flush @ 0x259d9e0 + zlib deflateInit2_ @ 0x24cd100 -> Z_BEST_SPEED)
     if (!noop_mode && get_cfg_bool("HOI4_ACCEL_FAST_SAVE", L"fast_save", def_core)) {
-        if (verify_sig(g_exe_base + RVA_FILE_FLUSH, SIG_FILE_FLUSH, sizeof(SIG_FILE_FLUSH)) &&
+        bool flush_ok = verify_sig(g_exe_base + RVA_FILE_FLUSH, SIG_FILE_FLUSH, sizeof(SIG_FILE_FLUSH)) &&
             install_abs_jmp(
                 g_exe_base + RVA_FILE_FLUSH,
-                reinterpret_cast<uintptr_t>(&hook_fast_flush))) {
+                reinterpret_cast<uintptr_t>(&hook_fast_flush));
+        uintptr_t tramp_z = install_trampoline_hook(
+            g_exe_base + RVA_DEFLATE_INIT2,
+            SIG_DEFLATE_INIT2,
+            sizeof(SIG_DEFLATE_INIT2),
+            reinterpret_cast<uintptr_t>(&hook_deflate_init2)
+        );
+        bool zlib_ok = (tramp_z != 0);
+        if (zlib_ok) {
+            g_orig_deflate_init2.store(tramp_z, std::memory_order_release);
+        }
+        if (flush_ok || zlib_ok) {
             g_fast_save_enabled.store(true, std::memory_order_release);
-            append_log_line("[hoi4-accel] Enabled FastSave (skipped blocking FlushFileBuffers stalls)\r\n");
+            char msg[160];
+            std::snprintf(
+                msg, sizeof(msg),
+                "[hoi4-accel] Enabled FastSave v2 (skip_flush=%d, fast_zlib_level1=%d)\r\n",
+                flush_ok ? 1 : 0, zlib_ok ? 1 : 0
+            );
+            append_log_line(msg);
         } else {
-            append_log_line("[hoi4-accel] SKIPPED FastSave (signature mismatch)\r\n");
+            append_log_line("[hoi4-accel] SKIPPED FastSave v2 (signature mismatch)\r\n");
         }
     }
 
